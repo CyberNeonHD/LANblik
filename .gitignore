@@ -1,0 +1,25 @@
+# Build output
+build/
+.gradle/
+.kotlin/
+
+# IDE
+.idea/
+*.iml
+
+# Local configuration
+local.properties
+
+# Signing material and packaged apps
+*.jks
+*.keystore
+*.apk
+*.idsig
+
+# Libraries, but keep the Gradle wrapper jar: it is required to build
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+
+# OS noise
+.DS_Store
+Thumbs.db

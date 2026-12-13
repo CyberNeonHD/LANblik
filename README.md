@@ -1,0 +1,29 @@
+# LANblik 0.1.3
+
+LANblik is a free, open-source network inventory app for Android 13+. It scans your Wi-Fi with mDNS, UPnP, a TCP sweep and router DNS, then saves each scan so you can see which devices appeared, returned or disappeared over time. Everything is stored locally on your phone.
+
+## How a scan works
+
+A scan runs four probes at the same time and combines their results by IP address:
+
+- DNS-SD/mDNS for printers, media players, HomeKit, NAS and similar services.
+- UPnP/SSDP for routers, TVs, consoles and storage devices.
+- A bounded TCP sweep of the local `/24` for every powered-on host, including devices that advertise no services.
+- Reverse DNS through the local resolver for the whole `/24`. Routers such as UniFi keep a PTR record for every DHCP client, which finds Windows laptops whose firewall silently drops mDNS, UPnP and TCP probes.
+
+A probe that is unavailable does not cancel the scan. Guest Wi-Fi or client isolation can still hide devices. Router DNS may briefly keep a name for a device that has just disconnected.
+
+
+## Updating
+
+The supplied development APK uses the same application ID, debug certificate and local SQLite profile format as earlier LANblik APKs. Install it over the previous version to retain local scans and labels. Do not uninstall the existing version first. APKs signed with a different development key have a different update identity.
+
+## Build
+
+Open the project in Android Studio with JDK 17 or later and platform SDK 36. The Gradle project uses Android Gradle Plugin 8.13.0 and Kotlin 2.1.21. Gradle sync needs access to its dependencies.
+
+The delivered APK was built with build-sdk.ps1 using the offline SDK tools, Kotlin 2.1.21 bundled with Android Studio, build-tools 36.1.0, JDK 21, and an existing Android debug keystore. The source archive contains no signing keys.
+
+## Verification
+
+tests/InventoryCheck.kt tests compatibility with the earlier saved profile format, matching across IP changes, new and returning device statuses, history retention and DNS PTR parsing. Compile it alongside Inventory.kt and DnsPacket.kt with org.json:json:20250517 and run be.lanblik.app.InventoryCheckKt on the JVM. Android device discovery requires an authorized Wi-Fi network. Local discovery is best-effort: guest networks and client isolation can hide devices, and a device that blocks mDNS, UPnP, TCP probes and has no router DNS record cannot be detected without root access.

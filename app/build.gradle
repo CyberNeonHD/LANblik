@@ -1,0 +1,19 @@
+plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' version '2.1.21' }
+
+android {
+    namespace 'be.lanblik.app'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'be.lanblik.app'
+        minSdk 33
+        targetSdk 36
+        versionCode 4
+        versionName '0.1.3'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+kotlin { jvmToolchain(17) }

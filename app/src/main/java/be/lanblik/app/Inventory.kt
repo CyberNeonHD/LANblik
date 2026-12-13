@@ -1,0 +1,202 @@
+package be.lanblik.app
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** One device observation reported by a discovery probe. */
+data class Announcement(
+    val name: String,
+    val type: String,
+    val ip: String,
+    val kind: String = "",
+    val source: String = "",
+    val identity: String = ""
+)
+
+/** A row of one scan, plus how it relates to the comparison scan. */
+data class ResultRow(val data: JSONObject, val status: String, val previousIp: String = "")
+
+fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
+fun JSONObject.records() = keys().asSequence().map { getJSONObject(it) }.toList()
+
+/**
+ * Local inventory stored as JSON.
+ *
+ * A profile holds a device table and up to [MAX_SCANS] scans. A device is matched
+ * by service key plus identity, so a host keeps its entry when its address or its
+ * advertised name changes.
+ */
+object Inventory {
+    fun create(id: String, name: String): JSONObject = JSONObject()
+        .put("id", id)
+        .put("name", name)
+        .put("sequence", 0)
+        .put("devices", JSONObject())
+        .put("scans", JSONArray())
+
+    /**
+     * Saves one scan and returns the updated profile.
+     *
+     * Observations are grouped per address, or per service when the address is
+     * still unknown, and matched against keys seen in earlier scans.
+     */
+    fun append(
+        old: JSONObject,
+        observations: List<Announcement>,
+        time: Long,
+        signal: Int?,
+        frequency: Int?
+    ): JSONObject {
+        val profile = JSONObject(old.toString())
+        val devices = profile.getJSONObject("devices")
+        val known = existingKeys(devices)
+        val groups = groupObservations(observations)
+
+        val used = mutableSetOf<String>()
+        val rows = JSONArray()
+        for (group in groups.values) {
+            rows.put(deviceRow(profile, devices, known, used, group, time))
+        }
+
+        val scan = JSONObject()
+            .put("at", time)
+            .put("rows", rows)
+            .put("signal", signal)
+            .put("band", frequency)
+        val scans = listOf(scan) + profile.getJSONArray("scans").objects().take(MAX_SCANS - 1)
+
+        // Devices no longer present in any retained scan and without user data are dropped.
+        dropUnusedDevices(devices, scans)
+        return profile.put("scans", JSONArray(scans))
+    }
+
+    /** Compares one saved scan with an older one and labels every device. */
+    fun compare(profile: JSONObject, index: Int, baseline: Int): List<ResultRow> {
+        val history = profile.getJSONArray("scans")
+        val scan = history.optJSONObject(index) ?: return emptyList()
+        val before = history.optJSONObject(baseline)
+        val devices = profile.getJSONObject("devices")
+        val previousRows = before?.getJSONArray("rows")?.objects().orEmpty()
+            .associateBy { it.getString("id") }
+            .toMutableMap()
+
+        val current = scan.getJSONArray("rows").objects().map { row ->
+            val previous = previousRows.remove(row.getString("id"))
+            val status = when {
+                before == null -> "Baseline"
+                previous != null -> "Seen"
+                devices.getJSONObject(row.getString("id")).getLong("first") > before.getLong("at") -> "New"
+                else -> "Returned"
+            }
+            ResultRow(row, status, changedAddress(row, previous))
+        }
+        return current + previousRows.values.map { ResultRow(it, "Not seen") }
+    }
+
+    private fun deviceRow(
+        profile: JSONObject,
+        devices: JSONObject,
+        known: Map<String, Set<String>>,
+        used: MutableSet<String>,
+        group: List<Announcement>,
+        time: Long
+    ): JSONObject {
+        val primary = group.sortedWith(PRIMARY_ORDER).first()
+        val keys = group.map(::key)
+
+        // Reuse an existing device only when exactly one known device owns the key.
+        val matches = keys.mapNotNull { known[it]?.singleOrNull() }.distinct()
+        val id = matches.singleOrNull()?.takeUnless(used::contains) ?: newDeviceId(profile)
+        used += id
+
+        val device = devices.optJSONObject(id) ?: JSONObject()
+            .put("id", id)
+            .put("first", time)
+            .put("label", "")
+            .put("icon", "")
+            .put("note", "")
+        val previousKeys = device.optJSONArray("keys") ?: JSONArray()
+        val allKeys = keys + (0 until previousKeys.length()).map(previousKeys::getString)
+        device
+            .put("keys", JSONArray(allKeys.distinct().take(MAX_KEYS_PER_DEVICE)))
+            .put("last", time)
+        devices.put(id, device)
+
+        return JSONObject()
+            .put("id", id)
+            .put("name", primary.name)
+            .put("ip", primary.ip)
+            .put("types", JSONArray(group.map { it.type }.distinct()))
+            .put("kind", primary.kind.ifEmpty { kind(primary.type) })
+            .put("sources", JSONArray(group.map { it.source.ifEmpty { "mDNS" } }.distinct()))
+    }
+
+    /** key -> ids of devices that already used that key. */
+    private fun existingKeys(devices: JSONObject): Map<String, Set<String>> {
+        val known = mutableMapOf<String, MutableSet<String>>()
+        for (device in devices.records()) {
+            val keys = device.getJSONArray("keys")
+            for (position in 0 until keys.length()) {
+                known.getOrPut(keys.getString(position)) { mutableSetOf() } += device.getString("id")
+            }
+        }
+        return known
+    }
+
+    private fun groupObservations(observations: List<Announcement>): Map<String, List<Announcement>> =
+        observations
+            .map { it.copy(type = it.type.trim('.').lowercase(), name = it.name.trim()) }
+            .groupBy { if (it.ip.isEmpty()) "service/" + key(it) else "ip/" + it.ip }
+
+    private fun dropUnusedDevices(devices: JSONObject, scans: List<JSONObject>) {
+        val retained = scans
+            .flatMap { it.getJSONArray("rows").objects() }
+            .map { it.getString("id") }
+            .toSet()
+        devices.records()
+            .filter { device ->
+                device.getString("id") !in retained &&
+                    listOf("label", "icon", "note").all { device.optString(it).isEmpty() }
+            }
+            .forEach { devices.remove(it.getString("id")) }
+    }
+
+    private fun changedAddress(row: JSONObject, previous: JSONObject?): String {
+        val old = previous?.optString("ip").orEmpty()
+        return if (old == row.optString("ip")) "" else old
+    }
+
+    private fun newDeviceId(profile: JSONObject): String {
+        val sequence = profile.getInt("sequence") + 1
+        profile.put("sequence", sequence)
+        return "d$sequence"
+    }
+
+    private fun kind(type: String) = when (type.substringBefore('.')) {
+        "_ipp", "_ipps" -> "Printer"
+        "_googlecast", "_airplay" -> "Media"
+        "_smb" -> "Storage"
+        "_home-assistant", "_hap" -> "Home"
+        else -> "Device"
+    }
+
+    private fun kindOf(item: Announcement) = item.kind.ifEmpty { kind(item.type) }
+
+    private val genericNames = setOf("Device", "Router", "Media device", "Printer", "Storage", "UPnP device")
+
+    /** Prefer the most specific announcement: a real name before a generic label. */
+    private val PRIMARY_ORDER = compareBy<Announcement> { kindOf(it) == "Device" }
+        .thenBy { it.name in genericNames }
+        .thenBy { key(it) }
+
+    // Match the exact DNS-SD key used by 0.1.0, including JSON.stringify escaping.
+    // identity keeps a device stable when its address or advertised name changes.
+    private fun key(item: Announcement): String = JSONArray()
+        .put(item.type)
+        .put(item.identity.ifEmpty { item.name })
+        .toString()
+        .replace("\\/", "/")
+
+    private const val MAX_SCANS = 50
+    private const val MAX_KEYS_PER_DEVICE = 20
+}
