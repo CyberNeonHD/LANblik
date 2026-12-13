@@ -26,4 +26,24 @@ The delivered APK was built with build-sdk.ps1 using the offline SDK tools, Kotl
 
 ## Verification
 
-tests/InventoryCheck.kt tests compatibility with the earlier saved profile format, matching across IP changes, new and returning device statuses, history retention and DNS PTR parsing. Compile it alongside Inventory.kt and DnsPacket.kt with org.json:json:20250517 and run be.lanblik.app.InventoryCheckKt on the JVM. Android device discovery requires an authorized Wi-Fi network. Local discovery is best-effort: guest networks and client isolation can hide devices, and a device that blocks mDNS, UPnP, TCP probes and has no router DNS record cannot be detected without root access.
+`tests/InventoryCheck.kt` is a small JVM test suite for the inventory code. It checks:
+
+- opening profiles saved by older LANblik versions
+- keeping a device's entry when its IP address changes
+- the New, Seen, Returned and Not seen statuses
+- how many scans are kept in history
+- parsing DNS PTR replies
+
+The suite uses `Inventory.kt` and `DnsPacket.kt`, so compile those files together, with an `org.json` library on the classpath (`org.json:json:20250517`), and run the `be.lanblik.app.InventoryCheckKt` main class:
+
+Example:
+```sh
+kotlinc -jvm-target 17 -include-runtime -classpath json-20250517.jar \
+  -d test.jar tests/InventoryCheck.kt \
+  app/src/main/java/be/lanblik/app/Inventory.kt \
+  app/src/main/java/be/lanblik/app/DnsPacket.kt
+
+java -cp "test.jar:json-20250517.jar" be.lanblik.app.InventoryCheckKt
+```
+
+Scanning real devices requires an authorized Wi-Fi network. Discovery is best-effort, since guest Wi-Fi and client isolation can hide devices. A host that ignores mDNS, UPnP and TCP probes and has no router DNS record cannot be found. (I think, need to research this further).
