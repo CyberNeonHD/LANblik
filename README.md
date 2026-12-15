@@ -1,4 +1,4 @@
-# LANblik 0.1.3
+# LANblik 0.1.4
 
 LANblik is a free, open-source network inventory app for Android 13+. It scans your Wi-Fi with mDNS, UPnP, a TCP sweep and router DNS, then saves each scan so you can see which devices appeared, returned or disappeared over time. Everything is stored locally on your phone.
 
@@ -12,6 +12,8 @@ A scan runs four probes at the same time and combines their results by IP addres
 - Reverse DNS through the local resolver for the whole `/24`. Routers such as UniFi keep a PTR record for every DHCP client, which finds Windows laptops whose firewall silently drops mDNS, UPnP and TCP probes.
 
 A probe that is unavailable does not cancel the scan. Guest Wi-Fi or client isolation can still hide devices. Router DNS may briefly keep a name for a device that has just disconnected.
+
+Where Android still exposes the ARP table, the MAC address of a host is also read and turned into a vendor name in the device details.
 
 
 ## Updating
@@ -33,15 +35,17 @@ The delivered APK was built with build-sdk.ps1 using the offline SDK tools, Kotl
 - the New, Seen, Returned and Not seen statuses
 - how many scans are kept in history
 - parsing DNS PTR replies
+- vendor lookup from a MAC address
 
-The suite uses `Inventory.kt` and `DnsPacket.kt`, so compile those files together, with an `org.json` library on the classpath (`org.json:json:20250517`), and run the `be.lanblik.app.InventoryCheckKt` main class:
+The suite uses `Inventory.kt`, `DnsPacket.kt` and `Vendor.kt`, so compile those files together, with an `org.json` library on the classpath (`org.json:json:20250517`), and run the `be.lanblik.app.InventoryCheckKt` main class:
 
 Example:
 ```sh
 kotlinc -jvm-target 17 -include-runtime -classpath json-20250517.jar \
   -d test.jar tests/InventoryCheck.kt \
   app/src/main/java/be/lanblik/app/Inventory.kt \
-  app/src/main/java/be/lanblik/app/DnsPacket.kt
+  app/src/main/java/be/lanblik/app/DnsPacket.kt \
+  app/src/main/java/be/lanblik/app/Vendor.kt
 
 java -cp "test.jar:json-20250517.jar" be.lanblik.app.InventoryCheckKt
 ```

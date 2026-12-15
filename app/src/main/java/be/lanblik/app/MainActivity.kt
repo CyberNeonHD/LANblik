@@ -689,6 +689,8 @@ class MainActivity : Activity() {
 
         if (advertised.isNotEmpty() && advertised != name) detailRow(card, "Advertised name", advertised)
         if (kind.isNotEmpty()) detailRow(card, "Type", kind)
+        val vendor = device.optString("vendor")
+        if (vendor.isNotEmpty()) detailRow(card, "Vendor", vendor)
         detailRow(card, "Source", sources.joinToString(", "))
         detailRow(card, "Services", services.joinToString(", ").replace("\"", "").ifEmpty { "—" })
         detailRow(card, "First seen", stamp(device.getLong("first")))

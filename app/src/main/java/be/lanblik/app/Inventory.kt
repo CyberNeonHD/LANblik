@@ -10,7 +10,8 @@ data class Announcement(
     val ip: String,
     val kind: String = "",
     val source: String = "",
-    val identity: String = ""
+    val identity: String = "",
+    val mac: String = ""
 )
 
 /** A row of one scan, plus how it relates to the comparison scan. */
@@ -120,6 +121,16 @@ object Inventory {
         device
             .put("keys", JSONArray(allKeys.distinct().take(MAX_KEYS_PER_DEVICE)))
             .put("last", time)
+
+        // Remember the MAC address so the vendor (OUI) can be shown later.
+        // The first known MAC wins.
+        if (device.optString("mac").isEmpty()) {
+            val mac = group.mapNotNull { it.mac.takeIf { value -> value.isNotEmpty() } }.firstOrNull() ?: ""
+            if (mac.isNotEmpty()) {
+                device.put("mac", mac)
+                Vendor.vendorOf(mac)?.let { device.put("vendor", it) }
+            }
+        }
         devices.put(id, device)
 
         return JSONObject()

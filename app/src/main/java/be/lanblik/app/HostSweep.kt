@@ -132,6 +132,7 @@ internal class HostSweep(
         reachable: Set<String>,
         routerNames: Map<String, String>
     ): List<Announcement> {
+        val arp = arpEntries()
         // Resolve names only for hosts the router did not already name.
         val unresolved = reachable.filterNot { routerNames.containsKey(it) }.toSet()
         val names = resolveNames(unresolved).toMutableMap()
@@ -140,21 +141,23 @@ internal class HostSweep(
         }
 
         val items = reachable.map { ip ->
-            announcement(names[ip] ?: "Device", ip, source = "Address sweep")
+            announcement(names[ip] ?: "Device", ip, source = "Address sweep", mac = arp[ip].orEmpty())
         }.toMutableList()
         for ((ip, name) in routerNames) {
-            if (ip !in reachable) items += announcement(name, ip, source = "Router DNS")
+            if (ip !in reachable) {
+                items += announcement(name, ip, source = "Router DNS", mac = arp[ip].orEmpty())
+            }
         }
-        for (ip in arpEntries()) {
+        for ((ip, mac) in arp) {
             if (ip !in reachable && !routerNames.containsKey(ip)) {
-                items += announcement("Device", ip, source = "ARP cache")
+                items += announcement("Device", ip, source = "ARP cache", mac = mac)
             }
         }
         return items
     }
 
-    private fun announcement(name: String, ip: String, source: String) =
-        Announcement(name, HOST_SERVICE_TYPE, ip, source = source, identity = "ip/$ip")
+    private fun announcement(name: String, ip: String, source: String, mac: String = "") =
+        Announcement(name, HOST_SERVICE_TYPE, ip, source = source, identity = "ip/" + ip, mac = mac)
 
     /** All usable addresses of the current Wi-Fi link, excluding this phone. */
     private fun hostsOnLocalSubnet(): List<String> {
@@ -231,19 +234,16 @@ internal class HostSweep(
      * Reads `/proc/net/arp`. Android 10+ usually blocks this file, so the list is
      * normally empty and that is not an error.
      */
-    private fun arpEntries(): List<String> = try {
+    private fun arpEntries(): Map<String, String> = try {
         val table = File(ARP_TABLE)
-        if (!table.canRead()) emptyList()
-        else table.readLines().drop(1).mapNotNull(::arpAddress).take(MAX_HOSTS)
+        if (!table.canRead()) emptyMap()
+        else table.readLines().drop(1).mapNotNull { line ->
+            val parts = line.trim().split(WHITESPACE)
+            if (parts.size < 4 || parts[2] == "0x0" || parts[3] == MAC_NONE) null
+            else parts[0].takeIf { IPV4.matches(it) }?.let { it to parts[3] }
+        }.take(MAX_HOSTS).toMap()
     } catch (e: Exception) {
-        emptyList()
-    }
-
-    private fun arpAddress(line: String): String? {
-        val parts = line.trim().split(WHITESPACE)
-        if (parts.size < 4) return null
-        if (parts[2] == "0x0" || parts[3] == MAC_NONE) return null
-        return parts[0].takeIf { IPV4.matches(it) }
+        emptyMap()
     }
 
     private fun deliver(

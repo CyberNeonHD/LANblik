@@ -46,5 +46,17 @@ fun main() {
     reply[6]=0
     reply[7]=1
     check(DnsPacket.parse(reply,reply.size,mapOf(7 to "192.0.2.142"))==Pair("192.0.2.142","LAPTOP-EXAMPLE"))
-    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention and DNS PTR checks.")
+    // OUI vendors: 00:00:0C is Cisco; unknown and empty input must stay null.
+    check(Vendor.vendorOf("00:00:0C:AA:BB:CC")=="Cisco Systems, Inc")
+    // 28-bit and 36-bit blocks must be matched before the 24-bit prefix.
+    check(Vendor.vendorOf("FC:61:79:0A:BB:CC")=="Zhuhai Anjubao Electronics Technology Co., Ltd.")
+    check(Vendor.vendorOf("8C:1F:64:FF:B0:12")=="Taicang T&W Electronics")
+    check(Vendor.vendorOf("")==null && Vendor.vendorOf(null)==null)
+    val withMac=Inventory.append(Inventory.create("mac","MAC"),listOf(
+        Announcement("Device","_host._tcp.","192.0.2.10",source="ARP cache",identity="ip/192.0.2.10",mac="00:00:0C:AA:BB:CC")
+    ),12,null,null)
+    val macRow=withMac.getJSONArray("scans").getJSONObject(0).getJSONArray("rows").getJSONObject(0)
+    val macDevice=withMac.getJSONObject("devices").getJSONObject(macRow.getString("id"))
+    check(macDevice.getString("mac")=="00:00:0C:AA:BB:CC" && macDevice.getString("vendor")=="Cisco Systems, Inc")
+    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR and vendor checks.")
 }
