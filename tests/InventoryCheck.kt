@@ -58,5 +58,164 @@ fun main() {
     val macRow=withMac.getJSONArray("scans").getJSONObject(0).getJSONArray("rows").getJSONObject(0)
     val macDevice=withMac.getJSONObject("devices").getJSONObject(macRow.getString("id"))
     check(macDevice.getString("mac")=="00:00:0C:AA:BB:CC" && macDevice.getString("vendor")=="Cisco Systems, Inc")
-    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR and vendor checks.")
+    // --- Diagnostics serialization, old-scan compatibility and warning derivation ---
+    val doneMdns = ProbeResult(Probe.MDNS, ProbePhase.DONE, count = 3, durationMs = 4100)
+    val doneSsdp = ProbeResult(Probe.SSDP, ProbePhase.DONE, count = 1, durationMs = 3800)
+    val doneSweep = ProbeResult(Probe.SWEEP, ProbePhase.DONE, count = 5, durationMs = 6200)
+    val skippedDns = ProbeResult(
+        Probe.DNS,
+        ProbePhase.SKIPPED,
+        error = "Address sweep needs a Wi-Fi IPv4 address.",
+        reason = SkipReason.NO_IPV4
+    )
+    check(doneMdns.summary() == "Done · 3 found · 4.1s")
+    check(doneSweep.summary() == "Done · 5 reachable · 6.2s")
+    check(skippedDns.summary() == "Skipped — no IPv4 on this Wi-Fi")
+    val errorProbe = ProbeResult(
+        Probe.SSDP,
+        ProbePhase.SKIPPED,
+        error = "UPnP search is unavailable.",
+        reason = SkipReason.PROBE_ERROR
+    )
+    check(errorProbe.summary() == "Skipped — probe error · UPnP search is unavailable.")
+
+    val cleanDiagnostics = ScanDiagnostics(
+        probes = listOf(doneMdns, doneSsdp, doneSweep, ProbeResult(Probe.DNS, ProbePhase.DONE, count = 2, durationMs = 2300)),
+        durationMs = 9000
+    )
+    check(cleanDiagnostics.warnings(8).isEmpty())
+    check(cleanDiagnostics.warnings(0) == listOf(ScanDiagnostics.WARNING_ZERO))
+
+    val diagProfile = Inventory.create("diag", "Diagnostics")
+    val diagObservations = listOf(
+        Announcement("Router", "_ssdp._tcp.", "192.0.2.1", kind = "Router", source = "UPnP", identity = "uuid:r")
+    )
+    val withDiagnostics = Inventory.append(diagProfile, diagObservations, 20, -50, 5180, cleanDiagnostics)
+    val diagScan = withDiagnostics.getJSONArray("scans").getJSONObject(0)
+    check(diagScan.has("diagnostics"))
+    val roundTrip = ScanDiagnostics.fromScan(diagScan)
+    check(roundTrip != null && roundTrip.probes.size == 4)
+    check(roundTrip?.probe(Probe.MDNS)?.count == 3)
+    check(roundTrip?.probe(Probe.MDNS)?.durationMs == 4100L)
+    check(roundTrip?.durationMs == 9000L)
+    check(ScanDiagnostics.scanWarnings(diagScan).isEmpty())
+    check(diagScan.getJSONObject("diagnostics").getJSONObject("probes").getJSONObject("sweep").getString("status") == "done")
+
+    val skippedSweep = ProbeResult(
+        Probe.SWEEP,
+        ProbePhase.SKIPPED,
+        error = "Address sweep needs a Wi-Fi IPv4 address.",
+        reason = SkipReason.NO_IPV4
+    )
+    val noIpv4Diagnostics = ScanDiagnostics(
+        probes = listOf(doneMdns, doneSsdp, skippedSweep, skippedDns),
+        hasIpv4 = false,
+        durationMs = 9000
+    )
+    val noIpv4Warnings = noIpv4Diagnostics.warnings(2)
+    check(noIpv4Warnings == listOf(ScanDiagnostics.WARNING_NO_IPV4))
+    val captiveDiagnostics = cleanDiagnostics.copy(captivePortal = true)
+    check(captiveDiagnostics.warnings(1).first() == ScanDiagnostics.WARNING_CAPTIVE)
+    val mdnsDiagnostics = ScanDiagnostics(
+        probes = listOf(
+            ProbeResult(Probe.MDNS, ProbePhase.SKIPPED, error = "mDNS is unavailable on this device.", reason = SkipReason.MDNS_UNAVAILABLE),
+            doneSsdp, doneSweep,
+            ProbeResult(Probe.DNS, ProbePhase.DONE, count = 1, durationMs = 2000)
+        )
+    )
+    check(mdnsDiagnostics.warnings(2) == listOf(ScanDiagnostics.WARNING_MDNS))
+    val partialDiagnostics = ScanDiagnostics(
+        probes = listOf(
+            doneMdns,
+            ProbeResult(Probe.SSDP, ProbePhase.SKIPPED, error = "UPnP search is unavailable.", reason = SkipReason.PROBE_ERROR),
+            doneSweep,
+            ProbeResult(Probe.DNS, ProbePhase.DONE, count = 1, durationMs = 2000)
+        )
+    )
+    check(partialDiagnostics.warnings(2) == listOf(ScanDiagnostics.WARNING_PARTIAL))
+    val allFailedDiagnostics = ScanDiagnostics(
+        probes = Probe.ALL.map { ProbeResult(it, ProbePhase.SKIPPED, reason = SkipReason.PROBE_ERROR) }
+    )
+    check(allFailedDiagnostics.warnings(1).first() == ScanDiagnostics.WARNING_ALL_FAILED)
+    check(ScanDiagnostics(cancelled = true).warnings(0) == listOf(ScanDiagnostics.WARNING_STOPPED))
+    check(ScanDiagnostics(wifiChanged = true).warnings(3) == listOf(ScanDiagnostics.WARNING_STOPPED))
+
+    // Old v0.1.4 scans have no diagnostics field and stay comparable/readable.
+    val oldScan = old.getJSONArray("scans").getJSONObject(0)
+    check(!oldScan.has("diagnostics"))
+    check(ScanDiagnostics.fromScan(oldScan) == null)
+    check(ScanDiagnostics.scanWarnings(oldScan).isEmpty())
+    check(!Inventory.append(Inventory.create("plain", "Plain"), emptyList(), 30, null, null)
+        .getJSONArray("scans").getJSONObject(0).has("diagnostics"))
+
+    val withWarnings = Inventory.append(
+        Inventory.create("warn", "Warn"),
+        emptyList(),
+        31,
+        null,
+        null,
+        ScanDiagnostics(probes = Probe.ALL.map { ProbeResult(it, ProbePhase.DONE, count = 0) })
+    )
+    val warnScan = withWarnings.getJSONArray("scans").getJSONObject(0)
+    check(ScanDiagnostics.scanWarnings(warnScan) == listOf(ScanDiagnostics.WARNING_ZERO))
+    val warnRoundTrip = ScanDiagnostics.fromScan(warnScan)
+    check(warnRoundTrip != null && warnRoundTrip.warnings(0) == listOf(ScanDiagnostics.WARNING_ZERO))
+
+    // --- Evidence confidence mapping, filter and lastConfirmedAt transitions ---
+    check(Evidence.ofSources(listOf("mDNS")) == Evidence.CONFIRMED)
+    check(Evidence.ofSources(listOf("UPnP")) == Evidence.CONFIRMED)
+    check(Evidence.ofSources(listOf("Address sweep")) == Evidence.CONFIRMED)
+    check(Evidence.ofSources(listOf("Router DNS")) == Evidence.UNCONFIRMED)
+    check(Evidence.ofSources(listOf("ARP cache")) == Evidence.UNCONFIRMED)
+    check(Evidence.ofSources(listOf("Router DNS", "mDNS")) == Evidence.CONFIRMED)
+    check(Evidence.ofSources(listOf("Router DNS", "Future probe")) == Evidence.UNCONFIRMED)
+    check(Evidence.ofSources(listOf("Future probe")) == Evidence.UNKNOWN)
+    check(Evidence.ofSources(listOf("")) == Evidence.UNKNOWN)
+    check(Evidence.ofSources(emptyList()) == Evidence.UNKNOWN)
+    check(Evidence.ofRow(JSONObject("""{"id":"d1","sources":[]}""")) == Evidence.UNKNOWN)
+    check(Evidence.ofRow(JSONObject("""{"id":"d1"}""")) == Evidence.UNKNOWN)
+    val legacyRow = oldScan.getJSONArray("rows").getJSONObject(0)
+    check(Evidence.ofRow(legacyRow) == Evidence.UNKNOWN)
+    check(Evidence.description(Evidence.CONFIRMED) == "Confirmed — a live service answered recently.")
+    check(Evidence.description(Evidence.UNCONFIRMED) == "Unconfirmed — not directly confirmed.")
+    check(Evidence.description(Evidence.UNKNOWN) == "Unknown — recorded by an older version.")
+
+    val evidenceProfile = Inventory.create("evidence", "Evidence")
+    val dnsOnly = Announcement("Laptop", "_host._tcp.", "192.0.2.20", source = "Router DNS", identity = "ip/192.0.2.20")
+    val routerOnly = Inventory.append(evidenceProfile, listOf(dnsOnly), 40, null, null)
+    val routerDevice = routerOnly.getJSONObject("devices").getJSONObject("d1")
+    check(!routerDevice.has("lastConfirmedAt"))
+    val routerRow = routerOnly.getJSONArray("scans").getJSONObject(0).getJSONArray("rows").getJSONObject(0)
+    check(Evidence.ofRow(routerRow) == Evidence.UNCONFIRMED)
+    check(Evidence.matchesFilter(ResultRow(routerRow, "Seen"), "Unconfirmed"))
+    check(Evidence.matchesFilter(ResultRow(routerRow, "Not seen"), "Unconfirmed"))
+    check(Evidence.matchesFilter(ResultRow(routerRow, "Visible"), "Visible"))
+    check(!Evidence.matchesFilter(ResultRow(routerRow, "Not seen"), "Visible"))
+    check(!Evidence.matchesFilter(ResultRow(routerRow, "Seen"), "New"))
+    check(Evidence.matchesFilter(ResultRow(routerRow, "New"), "New"))
+
+    val swept = Inventory.append(
+        routerOnly,
+        listOf(dnsOnly.copy(source = "Address sweep")),
+        50,
+        null,
+        null
+    )
+    check(swept.getJSONObject("devices").getJSONObject("d1").getLong("lastConfirmedAt") == 50L)
+    val mixed = Inventory.append(
+        swept,
+        listOf(
+            dnsOnly.copy(source = "mDNS", type = "_smb._tcp."),
+            dnsOnly
+        ),
+        60,
+        null,
+        null
+    )
+    check(mixed.getJSONObject("devices").getJSONObject("d1").getLong("lastConfirmedAt") == 60L)
+    val staleAgain = Inventory.append(mixed, listOf(dnsOnly), 70, null, null)
+    check(staleAgain.getJSONObject("devices").getJSONObject("d1").getLong("lastConfirmedAt") == 60L)
+    check(Evidence.ofRow(staleAgain.getJSONArray("scans").getJSONObject(0).getJSONArray("rows").getJSONObject(0)) == Evidence.UNCONFIRMED)
+
+    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence and filter checks.")
 }

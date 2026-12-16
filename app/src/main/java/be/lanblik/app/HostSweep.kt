@@ -18,6 +18,17 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+internal interface SweepListener {
+    fun onSweepStarted()
+    fun onSweepProgress(completed: Int, total: Int)
+    fun onSweepFinished(count: Int)
+    fun onDnsStarted()
+    fun onDnsFinished(count: Int)
+    fun onProbesSkipped(reason: String, error: String)
+}
 
 /**
  * Active reachability sweep of the local /24.
@@ -33,7 +44,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class HostSweep(
     context: Context,
     private val network: Network,
-    private val handler: Handler
+    private val handler: Handler,
+    private val listener: SweepListener? = null
 ) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val dns = DnsPtrProbe(connectivity, network)
@@ -57,16 +69,25 @@ internal class HostSweep(
     private fun sweep(done: (List<Announcement>?, String?) -> Unit) {
         val hosts = runCatching { hostsOnLocalSubnet() }.getOrDefault(emptyList())
         if (hosts.isEmpty()) {
-            deliver(done, emptyList(), "Address sweep needs a Wi-Fi IPv4 address.")
+            val error = "Address sweep needs a Wi-Fi IPv4 address."
+            emit { listener?.onProbesSkipped(SkipReason.NO_IPV4, error) }
+            deliver(done, emptyList(), error)
             return
         }
 
         // Router DNS runs in parallel with the TCP sweep; both are slow.
         val routerNames = ConcurrentHashMap<String, String>()
-        val dnsThread = Thread({ routerNames.putAll(dns.sweep(hosts)) }, "lanblik-dns").apply { start() }
+        emit { listener?.onDnsStarted() }
+        val dnsThread = Thread({
+            val names = dns.sweep(hosts)
+            routerNames.putAll(names)
+            if (!closed.get()) emit { listener?.onDnsFinished(names.size) }
+        }, "lanblik-dns").apply { start() }
 
+        emit { listener?.onSweepStarted() }
         val reachable = tcpSweep(hosts)
         if (closed.get()) return
+        emit { listener?.onSweepFinished(reachable.size) }
 
         try {
             dnsThread.join(DNS_WAIT_MS)
@@ -78,15 +99,36 @@ internal class HostSweep(
         deliver(done, buildAnnouncements(reachable, routerNames), null)
     }
 
+    private fun emit(event: () -> Unit) {
+        handler.post { if (!closed.get()) event() }
+    }
+
     /** Connects to every host in parallel and keeps the ones that answered. */
     private fun tcpSweep(hosts: List<String>): Set<String> {
         val reachable = ConcurrentHashMap.newKeySet<String>()
         val service = Executors.newFixedThreadPool(minOf(SWEEP_THREADS, hosts.size))
         pool = service
+        val total = hosts.size
+        val completed = AtomicInteger(0)
+        val lastProgress = AtomicLong(0L)
         for (host in hosts) {
             if (closed.get()) break
             service.execute {
-                if (!closed.get() && probe(host)) reachable.add(host)
+                try {
+                    if (!closed.get() && probe(host)) reachable.add(host)
+                } finally {
+                    val doneCount = completed.incrementAndGet()
+                    val now = System.currentTimeMillis()
+                    val previous = lastProgress.get()
+                    val final = doneCount == total
+                    if (final || (now - previous >= PROGRESS_INTERVAL_MS &&
+                            lastProgress.compareAndSet(previous, now))
+                    ) {
+                        handler.post {
+                            if (!closed.get()) listener?.onSweepProgress(doneCount, total)
+                        }
+                    }
+                }
             }
         }
         service.shutdown()
@@ -281,6 +323,7 @@ internal class HostSweep(
         const val DNS_WAIT_MS = 2_200L
         const val NAME_TIMEOUT_MS = 1_800L
         const val SWEEP_THREADS = 48
+        const val PROGRESS_INTERVAL_MS = 500L
         const val NAME_THREADS = 8
         const val MAX_HOSTS = 254
         const val MAX_SUBNET_SPAN = 255L

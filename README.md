@@ -1,4 +1,4 @@
-# LANblik 0.1.4
+# LANblik 0.1.5
 
 LANblik is a free, open-source network inventory app for Android 13+. It scans your Wi-Fi with mDNS, UPnP, a TCP sweep and router DNS, then saves each scan so you can see which devices appeared, returned or disappeared over time. Everything is stored locally on your phone.
 
@@ -12,6 +12,10 @@ A scan runs four probes at the same time and combines their results by IP addres
 - Reverse DNS through the local resolver for the whole `/24`. Routers such as UniFi keep a PTR record for every DHCP client, which finds Windows laptops whose firewall silently drops mDNS, UPnP and TCP probes.
 
 A probe that is unavailable does not cancel the scan. Guest Wi-Fi or client isolation can still hide devices. Router DNS may briefly keep a name for a device that has just disconnected.
+
+While a scan runs, Overview shows a live four-row checklist for mDNS, UPnP/SSDP, the TCP address sweep and router DNS, including probe results and sweep progress. After a scan, each saved scan stores per-probe status, timing, counts and derived warnings in a `diagnostics` object; the Overview card and the History diagnostics dialog explain missing devices, unavailable mDNS, captive portals or missing IPv4. Scans saved by v0.1.4 still load and compare unchanged and show that diagnostics were not recorded.
+
+Devices also carry an evidence confidence label derived from their recorded sources: live mDNS, UPnP or address-sweep answers are **Confirmed**, router DNS or ARP-cache entries are **Unconfirmed** (not necessarily offline), and rows without recognized sources are **Unknown**. The Devices filter can show only unconfirmed devices, and device details show when the device was last confirmed live. These fields are additive, so older profiles load unchanged.
 
 Where Android still exposes the ARP table, the MAC address of a host is also read and turned into a vendor name in the device details.
 
@@ -36,8 +40,10 @@ The delivered APK was built with build-sdk.ps1 using the offline SDK tools, Kotl
 - how many scans are kept in history
 - parsing DNS PTR replies
 - vendor lookup from a MAC address
+- diagnostics serialization, old-scan compatibility and warning derivation
+- evidence confidence mapping, the Unconfirmed filter and `lastConfirmedAt` transitions
 
-The suite uses `Inventory.kt`, `DnsPacket.kt` and `Vendor.kt`, so compile those files together, with an `org.json` library on the classpath (`org.json:json:20250517`), and run the `be.lanblik.app.InventoryCheckKt` main class:
+The suite uses `Inventory.kt`, `DnsPacket.kt`, `Vendor.kt` and `Diagnostics.kt`, so compile those files together, with an `org.json` library on the classpath (`org.json:json:20250517`), and run the `be.lanblik.app.InventoryCheckKt` main class:
 
 Example:
 ```sh
@@ -45,6 +51,7 @@ kotlinc -jvm-target 17 -include-runtime -classpath json-20250517.jar \
   -d test.jar tests/InventoryCheck.kt \
   app/src/main/java/be/lanblik/app/Inventory.kt \
   app/src/main/java/be/lanblik/app/DnsPacket.kt \
+  app/src/main/java/be/lanblik/app/Diagnostics.kt \
   app/src/main/java/be/lanblik/app/Vendor.kt
 
 java -cp "test.jar:json-20250517.jar" be.lanblik.app.InventoryCheckKt
