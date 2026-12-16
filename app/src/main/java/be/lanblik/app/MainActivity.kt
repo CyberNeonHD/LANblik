@@ -10,6 +10,7 @@ import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Color
 import android.graphics.Typeface
@@ -32,6 +33,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -141,20 +143,33 @@ class MainActivity : Activity() {
         "Home" to "⌂"
     )
 
-    private val ink = Color.rgb(16, 36, 46)
-    private val green = Color.rgb(0, 105, 93)
-    private val paper = Color.rgb(243, 247, 245)
-    private val lime = Color.rgb(172, 245, 131)
-    private val muted = Color.rgb(96, 120, 112)
-    private val outline = Color.rgb(216, 229, 223)
-    private val warning = Color.rgb(138, 90, 28)
-    private val cardTint = Color.rgb(247, 250, 249)
-    private val navIdle = Color.rgb(183, 207, 198)
-    private val seenBadge = Color.rgb(225, 245, 238)
-    private val returnedBadge = Color.rgb(255, 238, 196)
-    private val returnedText = Color.rgb(120, 84, 0)
-    private val absentBadge = Color.rgb(235, 241, 238)
-    private val absentText = Color.rgb(100, 120, 112)
+    private var palette = ThemePalette.LIGHT
+    private var onboardingDismissed = false
+    private val uiPrefs by lazy { getSharedPreferences(Onboarding.PREFS_NAME, MODE_PRIVATE) }
+
+    private val ink get() = palette.text
+    private val green get() = palette.green
+    private val paper get() = palette.background
+    private val lime get() = palette.lime
+    private val muted get() = palette.muted
+    private val outline get() = palette.outline
+    private val warning get() = palette.warning
+    private val cardTint get() = palette.cardTint
+    private val navIdle get() = palette.navIdle
+    private val seenBadge get() = palette.seenBadge
+    private val returnedBadge get() = palette.returnedBadge
+    private val returnedText get() = palette.returnedText
+    private val absentBadge get() = palette.absentBadge
+    private val absentText get() = palette.absentText
+    private val surface get() = palette.surface
+    private val onAccent get() = palette.onAccent
+    private val onChrome get() = palette.onChrome
+    private val chrome get() = palette.chrome
+    private val seenText get() = palette.seenText
+    private val limeSecondary get() = palette.limeSecondaryText
+    private val rippleColor get() = ColorStateList.valueOf(palette.ripple)
+    private val rippleOnAccent get() = ColorStateList.valueOf(palette.rippleOnAccent)
+    private val chromeInactiveRipple get() = ColorStateList.valueOf(palette.chromeInactiveRipple)
 
     /** Snapshot of the current Wi-Fi link. */
     private data class Radio(
@@ -196,11 +211,37 @@ class MainActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        syncPalette()
+        onboardingDismissed = uiPrefs.getBoolean(Onboarding.DISMISSED_KEY, false)
         openDatabase()
         buildLayout()
         registerBackHandler()
         radio = readRadio()
         render()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncPalette()
+        if (visible) render()
+    }
+
+    private fun syncPalette() {
+        val night = ThemeContrast.isNightMode(resources.configuration.uiMode)
+        palette = ThemePalette.forNight(night)
+        window?.let { window ->
+            window.decorView.setBackgroundColor(palette.background)
+            window.statusBarColor = palette.background
+            window.navigationBarColor = palette.background
+            window.insetsController?.setSystemBarsAppearance(
+                if (night) 0 else {
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                },
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            )
+        }
     }
 
     override fun onStart() {
@@ -315,7 +356,7 @@ class MainActivity : Activity() {
         nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(6), dp(6), dp(6), dp(6))
-            background = panel(ink, 24)
+            background = panel(chrome, 24)
             elevation = dp(10).toFloat()
         }
         root.addView(nav, LinearLayout.LayoutParams(-1, -2).apply {
@@ -390,14 +431,20 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- render
 
     private fun render() {
+        syncPalette()
+        root.setBackgroundColor(paper)
         content.removeAllViews()
         nav.removeAllViews()
         probeRowViews.clear()
         sweepCounterView = null
 
         label(content, "LANblik", 26, green, bold = true)
-        button(content, profile?.optString("name") ?: "Network profiles") { profilesMenu() }
-        label(content, tabs[tab], 28, ink, bold = true)
+        button(
+            content,
+            profile?.optString("name") ?: "Network profiles",
+            description = "Open profiles menu, current profile ${profile?.optString("name") ?: "none"}"
+        ) { profilesMenu() }
+        label(content, tabs[tab], 28, ink, bold = true).isAccessibilityHeading = true
 
         when (tab) {
             0 -> overview()
@@ -409,7 +456,9 @@ class MainActivity : Activity() {
     }
 
     private fun overview() {
+        if (Onboarding.shouldShow(onboardingDismissed)) onboardingCard()
         overviewHero()
+        networkHealthCard()
         scanAction()
         if (selectedQuarantined) recoveryBanner()
         if (scan != null) scanProgress()
@@ -418,23 +467,21 @@ class MainActivity : Activity() {
         val current = profile
         if (current == null) {
             if (quarantinedCount > 0 && profiles.isEmpty()) {
-                label(content, "No readable profiles are available. You can create a new profile and start scanning again.")
-                button(content, "Create profile", accent = true) { editProfileName(rename = false) }
-            } else {
-                label(content, "Choose a profile to save your first scan.")
+                label(content, "No readable profiles are available. You can create a new profile and start scanning again.", 13, warning)
             }
+            emptyState(EmptyStates.noProfile())
             shareSnapshotEntry(hasScan = false)
             return
         }
         val latest = current.optJSONArray("scans")?.optJSONObject(0)
         if (latest == null) {
-            label(content, "Your first scan creates a baseline.")
+            emptyState(EmptyStates.overview(true, false, radio.network != null)!!)
             shareSnapshotEntry(hasScan = false)
             return
         }
 
         watchBanner(current)
-        label(content, "Last scan", 20, ink, bold = true)
+        label(content, "Last scan", 20, ink, bold = true).isAccessibilityHeading = true
         label(content, stamp(latest.optLong("at", 0L)))
         val compareBase = comparisonBase(current, 0)
         stats(Inventory.compare(current, 0, compareBase))
@@ -445,19 +492,168 @@ class MainActivity : Activity() {
         shareSnapshotEntry(hasScan = true)
 
         if (deviceCount == 0) {
-            label(
-                content,
-                "No devices were found in this scan. Guest Wi-Fi or client isolation can block device-to-device traffic. See Scan diagnostics in History for what each probe reported.",
-                13,
-                warning
-            )
+            emptyState(EmptyStates.zeroDevices())
+        }
+    }
+
+    private fun onboardingCard() {
+        val card = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(16), dp(14), dp(16), dp(12))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val heading = label(card, Onboarding.HEADING, 16, ink, bold = true)
+        heading.isAccessibilityHeading = true
+        heading.contentDescription = Onboarding.contentDescription()
+        Onboarding.steps.forEach { step ->
+            val line = label(card, "${step.number}. ${step.text}", 14, ink)
+            line.setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        card.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        dialogButton(actions, "Run scan", accent = true, description = "Run your first scan") {
+            confirmScan()
+        }
+        dialogButton(actions, "Dismiss", accent = false, description = "Dismiss getting started") {
+            onboardingDismissed = true
+            uiPrefs.edit().putBoolean(Onboarding.DISMISSED_KEY, true).apply()
+            announce("Getting started dismissed.")
+            render()
+        }
+    }
+
+    private fun emptyState(state: EmptyState, parent: LinearLayout = content) {
+        val card = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(18), dp(18), dp(18), dp(14))
+            gravity = Gravity.CENTER_HORIZONTAL
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        parent.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        card.addView(TextView(this).apply {
+            text = state.icon
+            textSize = 30f
+            setTextColor(green)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(dp(56), dp(56)))
+        val title = TextView(this).apply {
+            text = state.title
+            textSize = 18f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            isAccessibilityHeading = true
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(8), 0, 0)
+        }
+        card.addView(title)
+        val body = TextView(this).apply {
+            text = state.body
+            textSize = 14f
+            setTextColor(ink)
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(6), 0, 0)
+        }
+        card.addView(body)
+        if (state.showWhyExplainer) {
+            val explainerTitle = TextView(this).apply {
+                text = EmptyStates.WHY_EXPLAINER_TITLE
+                textSize = 13f
+                setTextColor(green)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.START
+                setPadding(0, dp(12), 0, dp(2))
+            }
+            card.addView(explainerTitle)
+            state.whyExplainer.forEach { line ->
+                val item = TextView(this).apply {
+                    text = "• $line"
+                    textSize = 13f
+                    setTextColor(muted)
+                    setLineSpacing(dp(2).toFloat(), 1f)
+                    setPadding(0, dp(2), 0, dp(2))
+                }
+                card.addView(item, LinearLayout.LayoutParams(-1, -2))
+            }
+        }
+        if (state.hasAction && state.actionLabel != null) {
+            button(
+                card,
+                state.actionLabel,
+                accent = true,
+                description = state.actionLabel
+            ) { performEmptyAction(state.action) }
+        }
+    }
+
+    private fun performEmptyAction(action: EmptyAction) {
+        when (action) {
+            EmptyAction.CREATE_PROFILE -> editProfileName(rename = false)
+            EmptyAction.RUN_SCAN -> confirmScan()
+            EmptyAction.CLEAR_SEARCH -> {
+                query = ""
+                render()
+            }
+            EmptyAction.OPEN_WIFI_SETTINGS -> startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+            EmptyAction.VIEW_ALL_DEVICES -> {
+                filter = "All"
+                query = ""
+                render()
+            }
+            EmptyAction.GO_OVERVIEW -> go(0)
+            EmptyAction.NONE -> Unit
+        }
+    }
+
+    private fun scanSignals(profileJson: JSONObject?): List<Int?> =
+        profileJson?.optJSONArray("scans")?.let { scans ->
+            (0 until scans.length()).map { position ->
+                val scan = scans.optJSONObject(position) ?: return@map null
+                (scan.opt("signal") as? Number)?.toInt()
+            }
+        }.orEmpty()
+
+    private fun networkHealthCard() {
+        val spark = SparklineData.fromSignals(scanSignals(profile))
+        val card = column().apply {
+            background = panel(surface, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val heading = label(card, "This network", 15, ink, bold = true)
+        heading.isAccessibilityHeading = true
+        detailRow(card, "SSID", radio.name.ifEmpty { if (radio.network != null) "Hidden network" else "Unavailable" })
+        detailRow(card, "Band", radio.band)
+        detailRow(card, "Signal", SignalHealth.format(radio.signal))
+        detailRow(card, "Gateway", radio.gateway.ifEmpty { "Unavailable" })
+        detailRow(card, "DNS", radio.dns.ifEmpty { "Unavailable" })
+        val trendHeading = label(card, "Signal trend", 13, green, bold = true)
+        trendHeading.setPadding(0, dp(8), 0, dp(2))
+        if (spark.hasEnough) {
+            val sparkView = SparklineView(this, spark, green, green)
+            sparkView.contentDescription = spark.summary
+            card.addView(sparkView, LinearLayout.LayoutParams(-1, dp(36)))
+            val caption = label(card, spark.summary, 12, muted)
+            caption.setLineSpacing(dp(2).toFloat(), 1f)
+        } else {
+            val caption = label(card, SparklineData.NOT_ENOUGH, 12, muted)
+            caption.setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        val checklist = label(card, "If devices are missing", 13, green, bold = true)
+        checklist.setPadding(0, dp(10), 0, dp(2))
+        EmptyStates.whyExplainer.forEach { line ->
+            val item = label(card, "• $line", 12, muted)
+            item.setLineSpacing(dp(2).toFloat(), 1f)
         }
     }
 
     private fun recoveryBanner() {
         val card = column().apply {
             background = panel(returnedBadge, 16)
-            setPadding(dp(14), dp(10), dp(14), dp(4))
+            setPadding(dp(14), dp(10), dp(14), dp(8))
         }
         content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
         label(card, "LANblik recovered safely", 15, returnedText, bold = true).isAccessibilityHeading = true
@@ -472,7 +668,7 @@ class MainActivity : Activity() {
 
     private fun attentionCard() {
         val card = column().apply {
-            background = panel(Color.WHITE, 16)
+            background = panel(surface, 16)
             setPadding(dp(14), dp(10), dp(14), dp(6))
         }
         content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
@@ -539,18 +735,18 @@ class MainActivity : Activity() {
 
     private fun overviewHero() {
         val hero = column().apply {
-            background = panel(ink)
+            background = panel(chrome)
             setPadding(dp(18), dp(14), dp(18), dp(14))
         }
-        content.addView(hero)
+        content.addView(hero, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
         val title = radio.name.ifEmpty { if (radio.network != null) "Current Wi-Fi" else "Wi-Fi disconnected" }
-        label(hero, title, 21, Color.WHITE, bold = true)
+        label(hero, title, 21, onChrome, bold = true)
         val details = listOfNotNull(
-            radio.signal?.let { "$it dBm" },
+            radio.signal?.let { SignalHealth.format(it) },
             radio.frequency?.let { radio.band }
         ).joinToString("   ·   ")
-        label(hero, details, 24, Color.WHITE)
+        label(hero, details.ifEmpty { "Signal unavailable" }, 20, onChrome)
         label(hero, radio.status, 14, lime)
     }
 
@@ -572,7 +768,7 @@ class MainActivity : Activity() {
 
     private fun scanProgress() {
         val card = column().apply {
-            background = panel(Color.WHITE, 16)
+            background = panel(surface, 16)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
@@ -734,7 +930,7 @@ class MainActivity : Activity() {
 
     private fun diagnosticsCard(scan: JSONObject, deviceCount: Int) {
         val card = column().apply {
-            background = panel(Color.WHITE, 16)
+            background = panel(surface, 16)
             setPadding(dp(14), dp(10), dp(14), dp(10))
         }
         content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
@@ -775,15 +971,24 @@ class MainActivity : Activity() {
                 val count = rows.count {
                     if (state == "Visible") it.status != "Not seen" else it.status == state
                 }
+                val visible = state == "Visible"
                 val card = column().apply {
-                    background = panel(if (state == "Visible") lime else Color.WHITE, 16)
+                    background = RippleDrawable(
+                        rippleColor,
+                        panel(if (visible) lime else surface, 16),
+                        null
+                    )
                     setPadding(dp(14), dp(10), dp(14), dp(10))
+                    minimumHeight = dp(56)
                     isClickable = true
                     isFocusable = true
+                    contentDescription = "$state, $count devices. Double tap to filter."
                     setOnClickListener { showDeviceFilter(state) }
                 }
-                label(card, count.toString(), 26, ink, bold = true)
-                label(card, state, 12, green)
+                label(card, count.toString(), 26, if (visible) onAccent else ink, bold = true)
+                    .importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                label(card, state, 12, if (visible) limeSecondary else green)
+                    .importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 line.addView(card, LinearLayout.LayoutParams(0, -2, 1f).apply {
                     if (position > 0) leftMargin = dp(8)
                 })
@@ -844,7 +1049,7 @@ class MainActivity : Activity() {
     private fun watchlistCard(profileJson: JSONObject, compareBase: Int) {
         val entries = Watchlist.entries(profileJson, 0, compareBase)
         val card = column().apply {
-            background = panel(Color.WHITE, 16)
+            background = panel(surface, 16)
             setPadding(dp(14), dp(10), dp(14), dp(10))
         }
         content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
@@ -862,7 +1067,7 @@ class MainActivity : Activity() {
                 minimumHeight = dp(48)
                 setPadding(dp(10), dp(8), dp(10), dp(8))
                 background = RippleDrawable(
-                    ColorStateList.valueOf(Color.argb(24, 16, 36, 46)),
+                    rippleColor,
                     pill(cardTint),
                     null
                 )
@@ -872,9 +1077,10 @@ class MainActivity : Activity() {
             row.addView(TextView(this).apply {
                 text = icons[entry.kind] ?: "◇"
                 textSize = 20f
-                setTextColor(ink)
+                setTextColor(onAccent)
                 gravity = Gravity.CENTER
                 background = panel(lime, 12)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }, LinearLayout.LayoutParams(dp(40), dp(40)))
             val titles = column().apply { setPadding(dp(10), 0, dp(8), 0) }
             titles.addView(TextView(this).apply {
@@ -937,7 +1143,7 @@ class MainActivity : Activity() {
         val scans = scansOf(profileJson)
         val unexpected = Baseline.unexpectedDevices(profileJson, 0)
         val card = column().apply {
-            background = panel(Color.WHITE, 16)
+            background = panel(surface, 16)
             setPadding(dp(14), dp(10), dp(14), dp(10))
         }
         content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
@@ -994,7 +1200,7 @@ class MainActivity : Activity() {
     // ------------------------------------------------------- port inspector
 
     private fun portStatusPalette(status: String): Pair<Int, Int> = when (status) {
-        PortStatus.OPEN -> seenBadge to green
+        PortStatus.OPEN -> seenBadge to seenText
         PortStatus.FILTERED -> returnedBadge to returnedText
         else -> absentBadge to absentText
     }
@@ -1235,12 +1441,34 @@ class MainActivity : Activity() {
         if (current != null) actions += MenuAction("Export devices as CSV") { exportCsv() }
         actions += MenuAction("Import backup") { importBackup() }
 
-        AlertDialog.Builder(this)
-            .setTitle("Network profiles")
-            .setItems(actions.map { it.label }.toTypedArray()) { _, position ->
-                actions[position].action()
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        dialogHeader(view, "Network profiles")
+        lateinit var dialog: AlertDialog
+        actions.forEach { action ->
+            val row = TextView(this).apply {
+                text = action.label
+                textSize = 15f
+                setTextColor(ink)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                minimumHeight = dp(48)
+                isClickable = true
+                isFocusable = true
+                contentDescription = action.label
+                background = RippleDrawable(rippleColor, pill(surface), null)
+                setOnClickListener {
+                    dialog.dismiss()
+                    action.action()
+                }
             }
-            .show()
+            view.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        }
+        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(buttons, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        dialogButton(buttons, "Close", accent = false) { dialog.dismiss() }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
     }
 
     private fun selectProfile(position: Int) {
@@ -1252,22 +1480,42 @@ class MainActivity : Activity() {
 
     private fun editProfileName(rename: Boolean, after: (() -> Unit)? = null) {
         val field = EditText(this).apply {
+            hint = "Profile name"
+            contentDescription = "Profile name"
             setSingleLine()
             setText(if (rename) profile?.optString("name").orEmpty() else radio.name.ifEmpty { "Home" })
             selectAll()
+            setTextSize(15f)
+            setTextColor(ink)
+            setHintTextColor(muted)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            minimumHeight = dp(48)
+            background = pill(surface)
         }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(if (rename) "Rename profile" else "New profile")
-            .setView(field)
-            .setPositiveButton("Save", null)
-            .setNegativeButton("Cancel", null)
-            .show()
-
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        dialogHeader(view, if (rename) "Rename profile" else "New profile")
+        view.addView(field, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        val errorView = TextView(this).apply {
+            textSize = 13f
+            setTextColor(warning)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(8), 0, 0)
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        view.addView(errorView)
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        fun submit() {
             val name = field.text.toString().trim()
             if (!isValidProfileName(name, rename)) {
-                field.error = "Enter a unique name, up to 40 characters."
-                return@setOnClickListener
+                val message = "Enter a unique name, up to 40 characters."
+                field.error = message
+                errorView.text = message
+                errorView.visibility = View.VISIBLE
+                announce(message)
+                return
             }
             val existing = profile
             val updated = if (rename && existing != null) {
@@ -1276,12 +1524,19 @@ class MainActivity : Activity() {
                 Inventory.create(UUID.randomUUID().toString(), name)
             }
             if (persist(updated)) {
+                val message = if (rename) "Profile renamed." else "Profile created."
                 dialog.dismiss()
                 confirmedSession = ""
+                announce(message)
                 go(0)
                 after?.invoke()
             }
         }
+        dialogButton(actions, "Cancel", accent = false) { dialog.dismiss() }
+        dialogButton(actions, "Save", accent = true) { submit() }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
     }
 
     private fun isValidProfileName(name: String, rename: Boolean): Boolean {
@@ -1291,12 +1546,13 @@ class MainActivity : Activity() {
 
     private fun deleteProfile() {
         val current = profile ?: return
-        AlertDialog.Builder(this)
-            .setTitle("Delete " + current.optString("name") + "?")
-            .setMessage("Permanently remove this profile, scans and labels.")
-            .setNegativeButton("Keep", null)
-            .setPositiveButton("Delete") { _, _ -> performDelete(current) }
-            .show()
+        messageDialog(
+            title = "Delete " + current.optString("name") + "?",
+            message = "Permanently remove this profile, scans and labels.",
+            positiveLabel = "Delete",
+            negativeLabel = "Keep",
+            onPositive = { performDelete(current) }
+        )
     }
 
     private fun performDelete(target: JSONObject) {
@@ -1652,11 +1908,10 @@ class MainActivity : Activity() {
     private fun handleImportResult(result: BackupParse) {
         when (result) {
             is BackupParse.Failure -> {
-                AlertDialog.Builder(this)
-                    .setTitle("Could not import")
-                    .setMessage(result.message + "\n\nNothing was changed.")
-                    .setPositiveButton("Close", null)
-                    .show()
+                messageDialog(
+                    title = "Could not import",
+                    message = result.message + "\n\nNothing was changed."
+                )
                 notice(result.message)
                 announce(result.message)
             }
@@ -1665,11 +1920,10 @@ class MainActivity : Activity() {
                     BackupImport.plan(result.profiles, profiles) { UUID.randomUUID().toString() }
                 }.getOrNull()
                 if (plan == null) {
-                    AlertDialog.Builder(this)
-                        .setTitle("Could not import")
-                        .setMessage("Not a valid LANblik backup.\n\nNothing was changed.")
-                        .setPositiveButton("Close", null)
-                        .show()
+                    messageDialog(
+                        title = "Could not import",
+                        message = "Not a valid LANblik backup.\n\nNothing was changed."
+                    )
                     notice("Not a valid LANblik backup.")
                     announce("Not a valid LANblik backup.")
                     return
@@ -1844,8 +2098,8 @@ class MainActivity : Activity() {
                 minimumHeight = dp(48)
                 setPadding(dp(14), dp(8), dp(14), dp(8))
                 background = RippleDrawable(
-                    ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
-                    pill(Color.WHITE),
+                    rippleColor,
+                    pill(surface),
                     null
                 )
                 isClickable = true
@@ -1977,23 +2231,36 @@ class MainActivity : Activity() {
             return
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("Scan this Wi-Fi?")
-            .setMessage(
-                "Save this scan to " + target.getString("name") +
-                    "? Choose a separate profile for each network."
-            )
-            .setNegativeButton("Cancel", null)
-            .setNeutralButton("Profiles") { _, _ -> profilesMenu() }
-            .setPositiveButton("Scan") { _, _ ->
-                if (readRadio().session == current.session) {
-                    confirmedSession = current.session
-                    startScan(current, target)
-                } else {
-                    notice("Wi-Fi changed.")
-                }
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        dialogHeader(view, "Scan this Wi-Fi?")
+        view.addView(TextView(this).apply {
+            text = "Save this scan to " + target.getString("name") +
+                "? Choose a separate profile for each network."
+            textSize = 14f
+            setTextColor(ink)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(10), 0, 0)
+        })
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        dialogButton(actions, "Cancel", accent = false) { dialog.dismiss() }
+        dialogButton(actions, "Profiles", accent = false) {
+            dialog.dismiss()
+            profilesMenu()
+        }
+        dialogButton(actions, "Scan", accent = true) {
+            dialog.dismiss()
+            if (readRadio().session == current.session) {
+                confirmedSession = current.session
+                startScan(current, target)
+            } else {
+                notice("Wi-Fi changed.")
             }
-            .show()
+        }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
     }
 
     private fun startScan(current: Radio, target: JSONObject) {
@@ -2085,7 +2352,7 @@ class MainActivity : Activity() {
         val current = profile
         val scans = current?.optJSONArray("scans")?.objects().orEmpty()
         if (current == null || scans.isEmpty()) {
-            label(content, "No saved scans.")
+            EmptyStates.history(current != null, scans.size)?.let { emptyState(it) }
             return
         }
         val pinnedCount = scans.count { Baseline.isPinned(it) }
@@ -2124,8 +2391,8 @@ class MainActivity : Activity() {
 
         val main = column().apply {
             background = RippleDrawable(
-                ColorStateList.valueOf(Color.argb(24, 16, 36, 46)),
-                pill(Color.WHITE),
+                rippleColor,
+                pill(surface),
                 null
             )
             setPadding(dp(14), dp(10), dp(14), dp(10))
@@ -2166,21 +2433,22 @@ class MainActivity : Activity() {
         val pinButton = TextView(this).apply {
             text = if (pinned) "Unpin" else "Pin"
             textSize = 14f
-            setTextColor(ink)
+            setTextColor(if (pinned) onAccent else ink)
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(12), dp(12), dp(12))
             minimumHeight = dp(48)
             minimumWidth = dp(56)
             isFocusable = true
             isClickable = true
+            isSelected = pinned
             contentDescription = if (pinned) {
                 "Unpin baseline scan from ${stamp(at)}"
             } else {
                 "Pin scan from ${stamp(at)} as baseline"
             }
             background = RippleDrawable(
-                ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
-                pill(if (pinned) lime else Color.WHITE),
+                if (pinned) rippleOnAccent else rippleColor,
+                pill(if (pinned) lime else surface),
                 null
             )
             setOnClickListener { togglePin(profileJson, scans, position) }
@@ -2213,20 +2481,46 @@ class MainActivity : Activity() {
 
     private fun chooseComparison(scans: List<JSONObject>, selected: Int) {
         val choices = scans.drop(selected + 1).map { stamp(it.getLong("at")) } + "No comparison"
-        AlertDialog.Builder(this)
-            .setTitle("Compare with")
-            .setItems(choices.toTypedArray()) { _, choice ->
-                index = selected
-                base = selected + 1 + choice
-                baseManual = true
-                tab = 1
-                query = ""
-                filter = "All"
-                render()
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        dialogHeader(view, "Compare with")
+        val list = column()
+        view.addView(list, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        lateinit var dialog: AlertDialog
+        choices.forEachIndexed { choice, label ->
+            val row = TextView(this).apply {
+                text = label
+                textSize = 15f
+                setTextColor(ink)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                minimumHeight = dp(48)
+                isClickable = true
+                isFocusable = true
+                contentDescription = "Compare with $label"
+                background = RippleDrawable(rippleColor, pill(surface), null)
+                setOnClickListener {
+                    dialog.dismiss()
+                    index = selected
+                    base = selected + 1 + choice
+                    baseManual = true
+                    tab = 1
+                    query = ""
+                    filter = "All"
+                    render()
+                }
             }
-            .setNeutralButton("Diagnostics") { _, _ -> showScanDiagnostics(scans[selected]) }
-            .setNegativeButton("Close", null)
-            .show()
+            list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        }
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        dialogButton(actions, "Close", accent = false) { dialog.dismiss() }
+        dialogButton(actions, "Diagnostics", accent = true) {
+            dialog.dismiss()
+            showScanDiagnostics(scans[selected])
+        }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
     }
 
     private fun showScanDiagnostics(scan: JSONObject) {
@@ -2275,7 +2569,8 @@ class MainActivity : Activity() {
         view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
         lateinit var dialog: AlertDialog
         dialogButton(actions, "Close", accent = true) { dialog.dismiss() }
-        dialog = AlertDialog.Builder(this).setView(view).create()
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
         styleDialog(dialog)
     }
 
@@ -2284,13 +2579,13 @@ class MainActivity : Activity() {
     private fun devices() {
         val current = profile
         if (current == null) {
-            label(content, "Select a profile first.")
+            emptyState(EmptyStates.noProfile())
             shareSnapshotEntry(hasScan = false)
             return
         }
         val selected = current.optJSONArray("scans")?.optJSONObject(index)
         if (selected == null) {
-            label(content, "No saved scans.")
+            emptyState(EmptyStates.devices(true, false, 0, filter, query, 0, radio.network != null)!!)
             shareSnapshotEntry(hasScan = false)
             return
         }
@@ -2306,24 +2601,26 @@ class MainActivity : Activity() {
 
         val search = EditText(this).apply {
             hint = "Search name or IP"
+            contentDescription = "Search devices by name or IP"
             setSingleLine()
             setText(query)
             setTextSize(15f)
             setTextColor(ink)
             setHintTextColor(muted)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = pill(Color.WHITE)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            minimumHeight = dp(48)
+            background = pill(surface)
         }
         content.addView(search, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
 
         val filters = listOf("All", "Visible", "New", "Returned", "Not seen", "Unconfirmed", "Watched")
-        button(content, "Filter · $filter", accent = filter != "All") {
-            AlertDialog.Builder(this)
-                .setItems(filters.toTypedArray()) { _, choice ->
-                    filter = filters[choice]
-                    render()
-                }
-                .show()
+        button(
+            content,
+            "Filter · $filter",
+            accent = filter != "All",
+            description = "Filter devices, currently $filter"
+        ) {
+            showFilterDialog(filters)
         }
 
         val list = column()
@@ -2345,37 +2642,84 @@ class MainActivity : Activity() {
 
     private fun fillDeviceList(list: LinearLayout, rows: List<ResultRow>, profileJson: JSONObject) {
         list.removeAllViews()
-        for (result in rows) {
+        val matching = rows.filter { result ->
             val row = result.data
             val device = profileJson.getJSONObject("devices").getJSONObject(row.getString("id"))
             val name = device.optString("label").ifEmpty { row.getString("name") }
             val ip = row.optString("ip")
-            if (!matchesFilter(result, profileJson) || !matchesQuery(name, row.getString("name"), ip)) continue
-
+            matchesFilter(result, profileJson) && matchesQuery(name, row.getString("name"), ip)
+        }
+        for (result in matching) {
+            val row = result.data
+            val device = profileJson.getJSONObject("devices").getJSONObject(row.getString("id"))
+            val name = device.optString("label").ifEmpty { row.getString("name") }
+            val ip = row.optString("ip")
             val kind = device.optString("icon").ifEmpty { row.optString("kind") }
             deviceRow(list, name, ip, icons[kind] ?: "◇", result.status, Evidence.ofRow(row)) {
                 detail(profileJson, result)
             }
         }
-        if (list.childCount == 0) {
-            val watched = Watchlist.watchedCount(profileJson)
-            if (filter == "Watched" && watched == 0) {
-                list.addView(TextView(this).apply {
-                    text = "No watched devices yet — tap ☆ on a device to pin it here."
-                    textSize = 13f
-                    setTextColor(muted)
-                    setLineSpacing(dp(2).toFloat(), 1f)
-                    setPadding(0, dp(10), 0, dp(4))
-                })
-                button(list, "View all devices") {
-                    filter = "All"
-                    query = ""
+        if (matching.isEmpty()) {
+            val state = EmptyStates.devices(
+                hasProfile = true,
+                hasScan = true,
+                totalDevices = rows.size,
+                filter = filter,
+                query = query,
+                matchingCount = matching.size,
+                wifiConnected = radio.network != null
+            )
+            if (state != null) emptyState(state, list)
+        }
+    }
+
+    private fun showFilterDialog(filters: List<String>) {
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        val heading = TextView(this).apply {
+            text = "Filter devices"
+            textSize = 22f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+        }
+        view.addView(heading)
+        lateinit var dialog: AlertDialog
+        val list = column()
+        view.addView(list, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        filters.forEach { option ->
+            val selected = option == filter
+            val row = TextView(this).apply {
+                text = option
+                textSize = 15f
+                setTextColor(if (selected) onAccent else ink)
+                setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                minimumHeight = dp(48)
+                isFocusable = true
+                isClickable = true
+                isSelected = selected
+                contentDescription = if (selected) "$option, selected" else option
+                background = RippleDrawable(
+                    rippleColor,
+                    pill(if (selected) lime else surface),
+                    null
+                )
+                setOnClickListener {
+                    filter = option
+                    dialog.dismiss()
+                    announce("Showing $option devices.")
                     render()
                 }
-            } else {
-                label(list, "No matching devices.")
             }
+            list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
         }
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        dialogButton(actions, "Close", accent = false) { dialog.dismiss() }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
     }
 
     private fun matchesFilter(result: ResultRow, profileJson: JSONObject): Boolean {
@@ -2847,9 +3191,10 @@ class MainActivity : Activity() {
         header.addView(TextView(this).apply {
             text = icons[kind] ?: "◇"
             textSize = 26f
-            setTextColor(ink)
+            setTextColor(onAccent)
             gravity = Gravity.CENTER
             background = panel(lime, 18)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, LinearLayout.LayoutParams(dp(56), dp(56)))
 
         val titles = column().apply { setPadding(dp(14), 0, dp(8), 0) }
@@ -2886,8 +3231,9 @@ class MainActivity : Activity() {
     private fun applyWatchStar(star: TextView, name: String, watched: Boolean) {
         star.text = if (watched) "★" else "☆"
         star.setTextColor(if (watched) warning else muted)
+        star.isSelected = watched
         star.background = RippleDrawable(
-            ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
+            rippleColor,
             panel(if (watched) returnedBadge else cardTint, 24),
             null
         )
@@ -2900,18 +3246,7 @@ class MainActivity : Activity() {
         val device = updated.getJSONObject("devices").getJSONObject(id)
 
         val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
-        view.addView(TextView(this).apply {
-            text = "Edit device"
-            textSize = 22f
-            setTextColor(ink)
-            setTypeface(null, Typeface.BOLD)
-        })
-        view.addView(TextView(this).apply {
-            text = "Changes are stored on this phone."
-            textSize = 13f
-            setTextColor(muted)
-            setPadding(0, dp(3), 0, 0)
-        })
+        dialogHeader(view, "Edit device", "Changes are stored on this phone.")
 
         fun caption(value: String) {
             view.addView(TextView(this).apply {
@@ -2923,23 +3258,55 @@ class MainActivity : Activity() {
             })
         }
 
+        fun styleField(field: EditText, description: String) {
+            field.setTextColor(ink)
+            field.setHintTextColor(muted)
+            field.setTextSize(15f)
+            field.setPadding(dp(14), dp(12), dp(14), dp(12))
+            field.minimumHeight = dp(48)
+            field.background = pill(surface)
+            field.contentDescription = description
+        }
+
         caption("Custom name")
         val name = EditText(this).apply {
             hint = "For example, Living room TV"
             setSingleLine()
             setText(device.optString("label"))
-            setTextSize(15f)
         }
+        styleField(name, "Custom device name")
         view.addView(name, LinearLayout.LayoutParams(-1, -2))
 
         caption("Icon")
         val options = listOf("Automatic") + icons.keys
         val type = Spinner(this).apply {
-            adapter = ArrayAdapter(
+            contentDescription = "Device icon"
+            minimumHeight = dp(48)
+            adapter = object : ArrayAdapter<String>(
                 this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
+                android.R.layout.simple_spinner_item,
                 options
-            )
+            ) {
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    val text = super.getView(position, convertView, parent) as TextView
+                    text.setTextColor(ink)
+                    text.textSize = 15f
+                    text.setPadding(dp(8), dp(10), dp(8), dp(10))
+                    text.minimumHeight = dp(48)
+                    text.gravity = Gravity.CENTER_VERTICAL
+                    return text
+                }
+
+                override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    val text = super.getDropDownView(position, convertView, parent) as TextView
+                    text.setTextColor(ink)
+                    text.textSize = 15f
+                    text.setBackgroundColor(surface)
+                    text.setPadding(dp(12), dp(12), dp(12), dp(12))
+                    text.minimumHeight = dp(48)
+                    return text
+                }
+            }
             setSelection(options.indexOf(device.optString("icon")).coerceAtLeast(0))
         }
         view.addView(type, LinearLayout.LayoutParams(-1, -2))
@@ -2948,19 +3315,19 @@ class MainActivity : Activity() {
         val note = EditText(this).apply {
             hint = "Optional notes"
             setText(device.optString("note"))
-            setTextSize(15f)
             setSingleLine(false)
             minLines = 2
         }
+        styleField(note, "Device notes")
         view.addView(note, LinearLayout.LayoutParams(-1, -2))
 
         caption("MAC address")
         val mac = EditText(this).apply {
             hint = "AA:BB:CC:DD:EE:FF"
             setText(device.optString("mac"))
-            setTextSize(15f)
             setSingleLine()
         }
+        styleField(mac, "Device MAC address")
         view.addView(mac, LinearLayout.LayoutParams(-1, -2))
 
         caption("Watchlist")
@@ -2971,8 +3338,8 @@ class MainActivity : Activity() {
             minimumHeight = dp(48)
             setPadding(dp(12), dp(8), dp(12), dp(8))
             background = RippleDrawable(
-                ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
-                pill(Color.WHITE),
+                rippleColor,
+                pill(surface),
                 null
             )
             isClickable = true
@@ -2982,11 +3349,13 @@ class MainActivity : Activity() {
             textSize = 22f
             gravity = Gravity.CENTER
             includeFontPadding = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         val watchText = TextView(this).apply {
             textSize = 15f
             setTextColor(ink)
             setPadding(dp(8), 0, 0, 0)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         watchRow.addView(watchStar, LinearLayout.LayoutParams(dp(36), dp(36)))
         watchRow.addView(watchText, LinearLayout.LayoutParams(0, -2, 1f))
@@ -2996,6 +3365,7 @@ class MainActivity : Activity() {
             watchStar.text = if (watched) "★" else "☆"
             watchStar.setTextColor(if (watched) warning else muted)
             watchText.text = if (watched) "Watched" else "Not watched"
+            watchRow.isSelected = watched
             watchRow.contentDescription = "Watch this device, " +
                 (if (watched) "watched" else "not watched") + ". Double tap to toggle."
         }
@@ -3038,36 +3408,42 @@ class MainActivity : Activity() {
             }
         }
 
-        dialog = AlertDialog.Builder(this).setView(view).create()
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
         styleDialog(dialog)
     }
 
     private fun wifiScreen() {
-        val rows = listOf(
-            "Network" to radio.name,
-            "Status" to radio.status,
-            "Band" to radio.band,
-            "Signal" to radio.signal?.let { "$it dBm" },
-            "Frequency" to radio.frequency?.let { "$it MHz" },
-            "Link speed" to radio.speed?.let { "$it Mbps" },
-            "This phone" to radio.ip,
-            "Gateway" to radio.gateway,
-            "DNS" to radio.dns
-        )
-        val card = column().apply {
-            background = panel(Color.WHITE, 16)
-            setPadding(dp(16), dp(6), dp(16), dp(8))
-        }
-        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-        rows.forEach { (title, value) ->
-            label(card, title, 13, green, bold = true)
-            label(card, value.orEmpty().ifEmpty { "Unavailable" }, 17)
+        val disconnected = EmptyStates.wifi(radio.network != null)
+        if (disconnected != null) {
+            emptyState(disconnected)
+        } else {
+            networkHealthCard()
+            val rows = listOf(
+                "Status" to radio.status,
+                "Frequency" to radio.frequency?.let { "$it MHz" },
+                "Link speed" to radio.speed?.let { "$it Mbps" },
+                "This phone" to radio.ip
+            )
+            val card = column().apply {
+                background = panel(surface, 16)
+                setPadding(dp(16), dp(6), dp(16), dp(8))
+            }
+            content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+            rows.forEach { (title, value) ->
+                label(card, title, 13, green, bold = true)
+                label(card, value.orEmpty().ifEmpty { "Unavailable" }, 17)
+            }
         }
 
         if (radio.name.isEmpty() &&
             checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
         ) {
-            button(content, "Allow Wi-Fi name access") {
+            button(
+                content,
+                "Allow Wi-Fi name access",
+                description = "Allow Wi-Fi name access to show the network name"
+            ) {
                 requestPermissions(
                     arrayOf(
                         Manifest.permission.ACCESS_COARSE_LOCATION,
@@ -3101,20 +3477,24 @@ class MainActivity : Activity() {
             isClickable = true
             isFocusable = true
             background = RippleDrawable(
-                ColorStateList.valueOf(if (active) Color.argb(30, 16, 36, 46) else Color.argb(40, 255, 255, 255)),
+                if (active) rippleOnAccent else chromeInactiveRipple,
                 panel(if (active) lime else Color.TRANSPARENT, 18),
                 null
             )
+            minimumHeight = dp(56)
+            isSelected = active
+            contentDescription = if (active) "$title tab, selected" else "$title tab"
             setOnClickListener { if (!active) go(position) }
         }
 
-        val foreground = if (active) ink else navIdle
+        val foreground = if (active) onAccent else navIdle
         val icon = TextView(this).apply {
             text = glyph
             textSize = 19f
             setTextColor(foreground)
             gravity = Gravity.CENTER
             includeFontPadding = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         val caption = TextView(this).apply {
             text = title
@@ -3124,6 +3504,7 @@ class MainActivity : Activity() {
             includeFontPadding = false
             setPadding(0, dp(3), 0, 0)
             if (active) setTypeface(null, Typeface.BOLD)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         item.addView(icon, LinearLayout.LayoutParams(-1, -2))
         item.addView(caption, LinearLayout.LayoutParams(-1, -2))
@@ -3146,7 +3527,7 @@ class MainActivity : Activity() {
     private fun pill(color: Int) = GradientDrawable().apply {
         cornerRadius = dp(14).toFloat()
         setColor(color)
-        if (color == Color.WHITE) setStroke(dp(1), outline)
+        if (color == palette.surface) setStroke(dp(1), outline)
     }
 
     private fun label(
@@ -3178,19 +3559,21 @@ class MainActivity : Activity() {
         val view = TextView(this).apply {
             text = title
             textSize = 15f
-            setTextColor(ink)
+            setTextColor(if (accent) onAccent else ink)
             setPadding(dp(16), dp(12), dp(16), dp(12))
             gravity = Gravity.CENTER_VERTICAL
             setLineSpacing(dp(3).toFloat(), 1f)
             isEnabled = enabled
             isClickable = enabled
             isFocusable = true
+            isSelected = accent && enabled
             alpha = if (enabled) 1f else 0.45f
             minimumHeight = dp(48)
+            minimumWidth = dp(48)
             contentDescription = description ?: title
             background = RippleDrawable(
-                ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
-                pill(if (accent) lime else Color.WHITE),
+                if (accent) rippleOnAccent else rippleColor,
+                pill(if (accent) lime else surface),
                 null
             )
             if (enabled) setOnClickListener { action() }
@@ -3200,14 +3583,14 @@ class MainActivity : Activity() {
     }
 
     private fun statusPalette(status: String): Pair<Int, Int> = when (status) {
-        "New" -> lime to ink
+        "New" -> lime to onAccent
         "Returned" -> returnedBadge to returnedText
         "Not seen" -> absentBadge to absentText
-        else -> seenBadge to green
+        else -> seenBadge to seenText
     }
 
     private fun evidencePalette(evidence: String): Pair<Int, Int> = when (evidence) {
-        Evidence.CONFIRMED -> seenBadge to green
+        Evidence.CONFIRMED -> seenBadge to seenText
         Evidence.UNCONFIRMED -> returnedBadge to returnedText
         else -> absentBadge to absentText
     }
@@ -3226,9 +3609,10 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(10))
+            minimumHeight = dp(56)
             background = RippleDrawable(
-                ColorStateList.valueOf(Color.argb(24, 16, 36, 46)),
-                pill(Color.WHITE),
+                rippleColor,
+                pill(surface),
                 null
             )
             isClickable = true
@@ -3239,9 +3623,10 @@ class MainActivity : Activity() {
         row.addView(TextView(this).apply {
             text = glyph
             textSize = 22f
-            setTextColor(ink)
+            setTextColor(onAccent)
             gravity = Gravity.CENTER
             background = panel(lime, 14)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, LinearLayout.LayoutParams(dp(44), dp(44)))
 
         val titles = column().apply { setPadding(dp(12), 0, dp(8), 0) }
@@ -3294,20 +3679,23 @@ class MainActivity : Activity() {
         val view = TextView(this).apply {
             text = title
             textSize = 15f
-            setTextColor(ink)
+            setTextColor(if (accent) onAccent else ink)
             gravity = Gravity.CENTER
             setPadding(dp(16), dp(12), dp(16), dp(12))
             background = RippleDrawable(
-                ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
-                pill(if (accent) lime else Color.WHITE),
+                if (accent) rippleOnAccent else rippleColor,
+                pill(if (accent) lime else surface),
                 null
             )
             isEnabled = enabled
             isClickable = enabled
             isFocusable = true
+            isSelected = accent && enabled
             alpha = if (enabled) 1f else 0.45f
             minimumHeight = dp(48)
+            minimumWidth = dp(48)
             contentDescription = description ?: title
+            setLineSpacing(dp(2).toFloat(), 1f)
             if (enabled) setOnClickListener { action() }
         }
         parent.addView(view, LinearLayout.LayoutParams(0, -2, 1f).apply {
@@ -3319,7 +3707,7 @@ class MainActivity : Activity() {
     private fun styleDialog(dialog: AlertDialog) {
         dialog.setOnShowListener {
             dialog.window?.let { window ->
-                window.setBackgroundDrawable(panel(Color.WHITE, 24))
+                window.setBackgroundDrawable(panel(surface, 24))
                 val width = minOf(resources.displayMetrics.widthPixels - dp(32), dp(460))
                     .coerceAtLeast(dp(280))
                 window.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -3327,6 +3715,63 @@ class MainActivity : Activity() {
             }
         }
         dialog.show()
+    }
+
+    private fun dialogHeader(view: LinearLayout, title: String, subtitle: String? = null): TextView {
+        val heading = TextView(this).apply {
+            text = title
+            textSize = 22f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        view.addView(heading)
+        if (subtitle != null) {
+            view.addView(TextView(this).apply {
+                text = subtitle
+                textSize = 13f
+                setTextColor(muted)
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setPadding(0, dp(6), 0, 0)
+            })
+        }
+        return heading
+    }
+
+    private fun messageDialog(
+        title: String,
+        message: String,
+        positiveLabel: String = "Close",
+        negativeLabel: String? = null,
+        onPositive: (() -> Unit)? = null,
+        onNegative: (() -> Unit)? = null
+    ) {
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        dialogHeader(view, title)
+        view.addView(TextView(this).apply {
+            text = message
+            textSize = 14f
+            setTextColor(ink)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(10), 0, 0)
+        })
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        if (negativeLabel != null) {
+            dialogButton(actions, negativeLabel, accent = false) {
+                dialog.dismiss()
+                onNegative?.invoke()
+            }
+        }
+        dialogButton(actions, positiveLabel, accent = true) {
+            dialog.dismiss()
+            onPositive?.invoke()
+        }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
     }
 
     private fun detailRow(parent: LinearLayout, key: String, value: String): TextView {
@@ -3339,12 +3784,14 @@ class MainActivity : Activity() {
             textSize = 12f
             setTextColor(green)
             setTypeface(null, Typeface.BOLD)
+            setLineSpacing(dp(2).toFloat(), 1f)
         }, LinearLayout.LayoutParams(dp(108), -2))
         val valueView = TextView(this).apply {
             text = value
             textSize = 14f
             setTextColor(ink)
             setLineSpacing(dp(2).toFloat(), 1f)
+            minimumHeight = dp(24)
         }
         row.addView(valueView, LinearLayout.LayoutParams(0, -2, 1f))
         parent.addView(row)

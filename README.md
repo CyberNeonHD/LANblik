@@ -37,6 +37,12 @@ The profiles menu can export the selected profile or all profiles as a versioned
 
 Overview and Devices also offer Share snapshot, which builds a readable plain-text device list and sends it through the system share sheet. IP and MAC addresses are hidden by default and only included when explicitly turned on in the preview dialog; no data is saved and no network or storage permission is used.
 
+LANblik follows the Android system light/dark setting and updates immediately when it changes. The dark palette keeps the green/ink/lime character with contrast-checked text, badges and controls; light mode keeps the existing look. Interactive controls carry TalkBack labels and state descriptions, progress and status changes are announced, touch targets are at least 48dp, and dialogs scroll so larger system fonts and 200% scaling do not clip actions. The app still uses only programmatic Android Views with no new dependencies or permissions.
+
+On a fresh install, Overview shows a dismissible three-step getting-started card covering local-only operation, choosing a profile for the current Wi-Fi and running a first scan. Dismissal is stored in SharedPreferences so it does not return after restart. Dead ends now use one reusable empty-state layout with an icon, title, explanation and 48dp action for no profile, no scans, no search results, Wi-Fi disconnected and zero devices found; zero-result and Wi-Fi states also include a short "Why am I seeing nothing?" explainer about guest Wi-Fi/client isolation, VPNs and AP isolation.
+
+Overview and the Wi-Fi tab show a "This network" card with SSID, band, signal in dBm plus a plain-language rating (Excellent/Good/Weak/Very weak/Unavailable), gateway and DNS from the existing `Radio` snapshot, along with a static "If devices are missing" checklist. A custom sparkline draws signal values already stored with each retained scan, handling zero or one scan with "Scan twice to see trend." and missing values as gaps, and exposes a text summary such as "Signal trend, stable, latest -60 dBm" for TalkBack. The card adds no schema fields and requests no new permissions or location/Wi-Fi access.
+
 
 ## Updating
 
@@ -69,8 +75,10 @@ The delivered APK was built with build-sdk.ps1 using the offline SDK tools, Kotl
 - profile validation/normalization, orphan rows, scan limits, timestamp ordering and legacy compatibility
 - backup policy, restore planning, JSON envelope parse/serialize, import ID/name collision handling and CSV escaping
 - snapshot default redaction, opt-in IP/MAC, empty/no-scan states, line formatting and length cap
+- light/dark palette selection, night-mode detection and body-text/badge contrast checks
+- onboarding step content and dismissal state, empty-state selection and action mapping, signal rating thresholds, and sparkline trend/gap/bounds handling for 0, 1, 2 and many scans
 
-The suite uses `Inventory.kt`, `DnsPacket.kt`, `Vendor.kt`, `Diagnostics.kt`, `DeviceIdentity.kt`, `UpnpPolicy.kt`, `WakeOnLan.kt`, `ProfileSafety.kt`, `ProfileBackups.kt`, `BackupFiles.kt`, `DeviceSnapshot.kt` and `PortInspector.kt`, so compile those files together, with an `org.json` library on the classpath (`org.json:json:20250517`), and run the `be.lanblik.app.InventoryCheckKt` main class:
+The suite uses `Inventory.kt`, `DnsPacket.kt`, `Vendor.kt`, `Diagnostics.kt`, `DeviceIdentity.kt`, `UpnpPolicy.kt`, `WakeOnLan.kt`, `ProfileSafety.kt`, `ProfileBackups.kt`, `BackupFiles.kt`, `DeviceSnapshot.kt`, `PortInspector.kt`, `Experience.kt`, `NetworkHealth.kt` and `Theme.kt`, so compile those files together, with an `org.json` library on the classpath (`org.json:json:20250517`), and run the `be.lanblik.app.InventoryCheckKt` main class:
 
 Example:
 ```sh
@@ -87,7 +95,10 @@ kotlinc -jvm-target 17 -include-runtime -classpath json-20250517.jar \
   app/src/main/java/be/lanblik/app/ProfileBackups.kt \
   app/src/main/java/be/lanblik/app/BackupFiles.kt \
   app/src/main/java/be/lanblik/app/DeviceSnapshot.kt \
-  app/src/main/java/be/lanblik/app/PortInspector.kt
+  app/src/main/java/be/lanblik/app/PortInspector.kt \
+  app/src/main/java/be/lanblik/app/Experience.kt \
+  app/src/main/java/be/lanblik/app/NetworkHealth.kt \
+  app/src/main/java/be/lanblik/app/Theme.kt
 
 java -cp "test.jar:json-20250517.jar" be.lanblik.app.InventoryCheckKt
 ```
