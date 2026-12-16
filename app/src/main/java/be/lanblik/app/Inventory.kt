@@ -648,13 +648,31 @@ object Baseline {
 
     fun pinnedCount(profile: JSONObject): Int = scanList(profile).count { isPinned(it) }
 
-    /** Keeps all pinned scans plus the newest unpinned scans up to [max] total. */
+    /**
+     * Keeps up to [MAX_PINNED] newest pinned scans plus the newest remaining scans
+     * up to [max] total. Pinned scans beyond the soft cap lose their pin in the
+     * returned copies and compete with unpinned scans for the remaining slots.
+     */
     fun retainScans(scans: List<JSONObject>, max: Int = Inventory.MAX_SCANS): List<JSONObject> {
+        if (max <= 0) return emptyList()
         val sorted = scans.sortedByDescending { it.optLong("at", 0L) }
-        val pinned = sorted.filter { isPinned(it) }
-        val unpinned = sorted.filterNot { isPinned(it) }
+        val pinned = mutableListOf<JSONObject>()
+        val candidates = mutableListOf<JSONObject>()
+        var pinSlots = minOf(MAX_PINNED, max)
+        for (scan in sorted) {
+            if (isPinned(scan)) {
+                if (pinSlots > 0) {
+                    pinned += scan
+                    pinSlots--
+                } else {
+                    candidates += JSONObject(scan.toString()).apply { remove(KEY) }
+                }
+            } else {
+                candidates += scan
+            }
+        }
         val room = (max - pinned.size).coerceAtLeast(0)
-        return (pinned + unpinned.take(room)).sortedByDescending { it.optLong("at", 0L) }
+        return (pinned + candidates.take(room)).sortedByDescending { it.optLong("at", 0L) }
     }
 
     /** Returns a copy of [profile] with one scan pinned or unpinned; input is not mutated. */
