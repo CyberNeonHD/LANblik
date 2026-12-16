@@ -61,7 +61,7 @@ object DeviceSnapshot {
 
         if (!hasScan || rows.isEmpty()) {
             val message = if (!hasScan) {
-                "No devices to share yet — run a scan first."
+                "No devices to share yet. Run a scan first."
             } else {
                 "No devices were found in this view."
             }
@@ -86,8 +86,8 @@ object DeviceSnapshot {
             }.ifEmpty { "Unknown" }
 
             out.append(position + 1).append(". ")
-                .append(clean(name, 100)).append(" — ")
-                .append(clean(kind, 40)).append(" — ")
+                .append(clean(name, 100)).append(" - ")
+                .append(clean(kind, 40)).append(" - ")
                 .append(clean(result.status, 40)).append("\n")
             out.append("   Vendor: ").append(clean(vendor, 100)).append("\n")
             if (options.includeIp) {

@@ -73,7 +73,7 @@ data class ProbeResult(
             reason != SkipReason.CANCELLED &&
             reason != SkipReason.WIFI_CHANGED
         val detail = if (showError) " · " + error.take(80) else ""
-        return if (reason.isEmpty()) "Skipped" else "Skipped — $reason$detail"
+        return if (reason.isEmpty()) "Skipped" else "Skipped: $reason$detail"
     }
 
     companion object {
@@ -131,7 +131,7 @@ data class ScanDiagnostics(
     companion object {
         const val KEY = "diagnostics"
 
-        const val WARNING_STOPPED = "Scan stopped early — results were not saved."
+        const val WARNING_STOPPED = "Scan stopped early: results were not saved."
         const val WARNING_CAPTIVE =
             "This Wi-Fi asks you to sign in before devices can be discovered. Sign in, then scan again."
         const val WARNING_NO_IPV4 =
@@ -141,7 +141,7 @@ data class ScanDiagnostics(
         const val WARNING_MDNS =
             "mDNS is unavailable on this device (Android 33+ may need a system update). Other probes still ran."
         const val WARNING_PARTIAL =
-            "One probe gave no answers while others succeeded. Results may be incomplete — missing devices are not necessarily gone."
+            "One probe gave no answers while others succeeded. Results may be incomplete. Missing devices are not necessarily gone."
         const val WARNING_ZERO =
             "No devices answered. If this is a guest network, device-to-device discovery may be blocked. Try your main home Wi-Fi."
 

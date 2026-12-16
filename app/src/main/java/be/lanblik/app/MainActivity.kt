@@ -855,11 +855,11 @@ class MainActivity : Activity() {
         }
         ProbePhase.DONE -> when {
             id == Probe.SWEEP -> "Done · ${live.count} reachable"
-            live.count == 0 && othersRunning(id) -> "No answers — others still running"
+            live.count == 0 && othersRunning(id) -> "No answers: others still running"
             else -> "Done · ${live.count} found"
         }
-        ProbePhase.SKIPPED -> "Skipped — ${live.reason.ifEmpty { SkipReason.PROBE_ERROR }}"
-        else -> "Pending — waiting to start"
+        ProbePhase.SKIPPED -> "Skipped: ${live.reason.ifEmpty { SkipReason.PROBE_ERROR }}"
+        else -> "Pending: waiting to start"
     }
 
     private fun applyProbeState(id: String, glyph: TextView, state: TextView, row: LinearLayout) {
@@ -1061,7 +1061,7 @@ class MainActivity : Activity() {
         val heading = label(card, "Watchlist (${entries.size})", 15, ink, bold = true)
         heading.isAccessibilityHeading = true
         if (entries.isEmpty()) {
-            val hint = label(card, "No watched devices yet — tap ☆ on a device to pin it here.", 13, muted)
+            val hint = label(card, "No watched devices yet. Tap ☆ on a device to pin it here.", 13, muted)
             hint.setLineSpacing(dp(2).toFloat(), 1f)
             return
         }
@@ -1157,7 +1157,7 @@ class MainActivity : Activity() {
         if (!unexpected.hasBaseline) {
             val body = label(
                 card,
-                "No pinned baseline yet — pin a scan in History to compare against a known-good state.",
+                "No pinned baseline yet. Pin a scan in History to compare against a known-good state.",
                 13,
                 muted
             )
@@ -1249,13 +1249,13 @@ class MainActivity : Activity() {
         val current = readRadio()
         val network = current.network
         if (network == null) {
-            val message = "Wi-Fi unavailable — connect to Wi-Fi to inspect ports."
+            val message = "Wi-Fi unavailable. Connect to Wi-Fi to inspect ports."
             notice(message)
             announce(message)
             return
         }
         if (host.isBlank()) {
-            val message = "No IP address for $name — port inspection needs an IPv4 address."
+            val message = "No IP address for $name. Port inspection needs an IPv4 address."
             notice(message)
             announce(message)
             return
@@ -1282,7 +1282,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(3), 0, 0)
         })
         view.addView(TextView(this).apply {
-            text = "On-demand only — routine scans never probe ports. " +
+            text = "On-demand only: routine scans never probe ports. " +
                 "Inspection is local and read-only; nothing is changed on your network."
             textSize = 13f
             setTextColor(muted)
@@ -1607,7 +1607,7 @@ class MainActivity : Activity() {
         }
         val restored = ProfileSafety.parse(backup.body).profile
         if (restored == null || restored.optString("id") != id) {
-            val message = "Could not restore — current profile left unchanged."
+            val message = "Could not restore. Current profile left unchanged."
             notice(message)
             announce(message)
             return
@@ -1662,7 +1662,7 @@ class MainActivity : Activity() {
                 confirmedSession = ""
                 render()
             } else {
-                val message = "Could not restore — current profile left unchanged."
+                val message = "Could not restore. Current profile left unchanged."
                 errorView.text = message
                 errorView.visibility = View.VISIBLE
                 notice(message)
@@ -2093,7 +2093,7 @@ class MainActivity : Activity() {
             isAccessibilityHeading = true
         })
         view.addView(TextView(this).apply {
-            text = "Shares a plain-text list of devices you are viewing. IP and MAC are hidden unless you turn them on. Review before sending — text leaves the app."
+            text = "Shares a plain-text list of devices you are viewing. IP and MAC are hidden unless you turn them on. Review before sending: text leaves the app."
             textSize = 13f
             setTextColor(muted)
             setLineSpacing(dp(2).toFloat(), 1f)
@@ -2205,7 +2205,7 @@ class MainActivity : Activity() {
             preview.text = shown
             preview.contentDescription = "Snapshot preview. $shown"
             val canShare = rows.isNotEmpty()
-            helper.text = if (canShare) "" else "No devices to share yet — run a scan first."
+            helper.text = if (canShare) "" else "No devices to share yet. Run a scan first."
             helper.visibility = if (canShare) View.GONE else View.VISIBLE
             shareButton.isEnabled = canShare
             shareButton.isClickable = canShare
@@ -2812,12 +2812,12 @@ class MainActivity : Activity() {
                 setPadding(0, 0, 0, dp(6))
             })
         }
-        detailRow(card, "Services", services.joinToString(", ").replace("\"", "").ifEmpty { "—" })
+        detailRow(card, "Services", services.joinToString(", ").replace("\"", "").ifEmpty { "-" })
         detailRow(card, "First seen", stamp(device.getLong("first")))
         detailRow(card, "Last seen", stamp(device.getLong("last")))
         detailRow(card, "Availability", timeline.availabilityText())
         if (result.previousIp.isNotEmpty()) detailRow(card, "Previous IP", result.previousIp)
-        detailRow(card, "MAC", mac.ifEmpty { "Not known — add in Edit" })
+        detailRow(card, "MAC", mac.ifEmpty { "Not known (add in Edit)" })
 
         val note = device.optString("note")
         if (note.isNotEmpty()) detailRow(card, "Notes", note)
@@ -2837,7 +2837,7 @@ class MainActivity : Activity() {
         })
         if (identity.isEmpty) {
             identityCard.addView(TextView(this).apply {
-                text = "No manufacturer or model advertised — some devices share nothing."
+                text = "No manufacturer or model advertised. Some devices share nothing."
                 textSize = 13f
                 setTextColor(muted)
                 setLineSpacing(dp(2).toFloat(), 1f)
@@ -2878,7 +2878,7 @@ class MainActivity : Activity() {
         }
         inspectorCard.addView(inspectorTitle)
         listOf(
-            "On-demand only — routine scans never probe ports.",
+            "On-demand only: routine scans never probe ports.",
             "Checks ${PortInspector.PORTS.size} common ports on this device only. " +
                 "Nothing is changed on your network. Inspection is local and read-only."
         ).forEach { line ->
@@ -3004,7 +3004,7 @@ class MainActivity : Activity() {
 
         if (timeline.totalScans == 0) {
             view.addView(TextView(this).apply {
-                text = "No history yet — run a scan first."
+                text = "No history yet. Run a scan first."
                 textSize = 13f
                 setTextColor(muted)
                 setPadding(0, dp(14), 0, dp(6))
@@ -3019,8 +3019,8 @@ class MainActivity : Activity() {
             }
             view.addView(summaryCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
             summaryCard.addView(badge("${timeline.availability}%", badgeColor, badgeTextColor))
-            val first = timeline.firstSeenAt?.let { stamp(it) } ?: "—"
-            val last = timeline.lastSeenAt?.let { stamp(it) } ?: "—"
+            val first = timeline.firstSeenAt?.let { stamp(it) } ?: "-"
+            val last = timeline.lastSeenAt?.let { stamp(it) } ?: "-"
             val summary = TextView(this).apply {
                 text = "Seen ${timeline.seenScans} of ${timeline.totalScans} scans · " +
                     "${timeline.availability}% · $first → $last"
@@ -3042,7 +3042,7 @@ class MainActivity : Activity() {
             }
             if (timeline.singleScan) {
                 view.addView(TextView(this).apply {
-                    text = "Only one scan retained — the timeline appears after the next scan."
+                    text = "Only one scan retained. The timeline appears after the next scan."
                     textSize = 13f
                     setTextColor(muted)
                     setLineSpacing(dp(2).toFloat(), 1f)
@@ -3055,7 +3055,7 @@ class MainActivity : Activity() {
             for (entry in timeline.entries) {
                 val (statusColor, statusTextColor) = statusPalette(entry.status)
                 val whenText = stamp(entry.at)
-                val ipText = entry.ip.ifEmpty { "—" }
+                val ipText = entry.ip.ifEmpty { "-" }
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -3112,19 +3112,19 @@ class MainActivity : Activity() {
 
     private fun copyText(label: String, value: String, success: String) {
         if (value.isEmpty()) {
-            notice("Could not copy — try again.")
+            notice("Could not copy. Try again.")
             return
         }
         try {
             val manager = getSystemService(ClipboardManager::class.java)
             if (manager == null) {
-                notice("Could not copy — try again.")
+                notice("Could not copy. Try again.")
                 return
             }
             manager.setPrimaryClip(ClipData.newPlainText(label, value))
             notice(success)
         } catch (e: Exception) {
-            notice("Could not copy — try again.")
+            notice("Could not copy. Try again.")
         }
     }
 
@@ -3158,7 +3158,7 @@ class MainActivity : Activity() {
         val current = readRadio()
         val network = current.network
         if (network == null || !visible) {
-            notice("Could not send — check Wi-Fi connection.")
+            notice("Could not send. Check Wi-Fi connection.")
             return
         }
         val link = connectivity.getLinkProperties(network)
@@ -3174,9 +3174,9 @@ class MainActivity : Activity() {
                 if (!visible) return@post
                 notice(
                     if (sent) {
-                        "Wake packet sent — delivery is not confirmable."
+                        "Wake packet sent. Delivery is not confirmable."
                     } else {
-                        "Could not send — check Wi-Fi connection."
+                        "Could not send. Check Wi-Fi connection."
                     }
                 )
             }
@@ -3486,7 +3486,7 @@ class MainActivity : Activity() {
         heading.isAccessibilityHeading = true
         val trust = label(
             card,
-            "Merging is always manual — LANblik never merges automatically.",
+            "Merging is always manual: LANblik never merges automatically.",
             12,
             muted
         )
@@ -3495,7 +3495,7 @@ class MainActivity : Activity() {
         for (hint in hints) {
             val newName = Duplicates.deviceName(profileJson, hint.newId, scanIndex)
             val existingName = Duplicates.deviceName(profileJson, hint.existingId, scanIndex)
-            val sentence = "\u201C$newName (New)\u201D looks like \u201C$existingName (Not seen)\u201D — " +
+            val sentence = "\u201C$newName (New)\u201D looks like \u201C$existingName (Not seen)\u201D: " +
                 Duplicates.describe(hint.reason) +
                 ". Merge keeps labels, notes and history."
             val text = label(card, sentence, 13, ink)
@@ -3551,7 +3551,7 @@ class MainActivity : Activity() {
                     render()
                 } else if (persist(result.profile)) {
                     val keptName = Duplicates.deviceName(result.profile, result.survivorId)
-                    val message = "Merged — history kept on $keptName."
+                    val message = "Merged: history kept on $keptName."
                     notice(message)
                     announce(message)
                     render()
@@ -3599,6 +3599,15 @@ class MainActivity : Activity() {
         )
         val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
         dialogHeader(view, BuildInfo.ENTRY_TITLE, "Version and update identity on this device.")
+        val maker = TextView(this).apply {
+            text = info.makerCredit
+            textSize = 15f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(10), 0, 0)
+            contentDescription = BuildInfo.MAKER_CREDIT_DESCRIPTION
+        }
+        view.addView(maker)
 
         val (badgeColor, badgeTextColor) = when (info.status) {
             SigningStatus.VERIFIED -> seenBadge to seenText

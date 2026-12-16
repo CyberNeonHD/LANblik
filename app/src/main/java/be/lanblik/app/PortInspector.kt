@@ -101,7 +101,7 @@ object PortInspector {
         return if (service.isEmpty()) port.toString() else "$port · $service"
     }
 
-    fun formatRow(port: Int, status: String): String = "${rowTitle(port)} — $status"
+    fun formatRow(port: Int, status: String): String = "${rowTitle(port)}: $status"
 
     fun contentDescription(port: Int, status: String): String {
         val service = label(port)

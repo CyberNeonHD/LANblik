@@ -19,7 +19,9 @@ data class AboutBuildInfo(
     val installedSignature: String,
     val expectedSignature: String,
     val status: SigningStatus
-)
+) {
+    val makerCredit: String get() = BuildInfo.MAKER_CREDIT
+}
 
 /**
  * Pure helpers for build metadata, certificate fingerprints and update identity.
@@ -30,9 +32,12 @@ object BuildInfo {
     const val ENTRY_TITLE = "About this build"
     const val UNAVAILABLE = "Unavailable"
     const val NOT_CONFIGURED = "Not configured"
+    const val MAKER_NAME = "Kobibyte"
+    const val MAKER_CREDIT = "Made by $MAKER_NAME"
+    const val MAKER_CREDIT_DESCRIPTION = "LANblik is made by $MAKER_NAME"
 
     const val UPDATE_IDENTITY_EXPLANATION =
-        "Android treats a different signature as a different app identity — updates must use " +
+        "Android treats a different signature as a different app identity: updates must use " +
             "the same signature or be reinstalled. This build makes no network or auto-update calls."
 
     const val SIGNING_CAVEAT =
