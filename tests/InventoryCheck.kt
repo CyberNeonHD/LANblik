@@ -1519,7 +1519,316 @@ fun main() {
     check(gapTrend.points.filterNotNull().all { it.x in 0f..1f && it.y in 0f..1f })
     check(SparklineData.fromSignals(listOf(-55, -55)).points.map { it?.y } == listOf(0.5f, 0.5f))
 
-    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence, filter, enrichment, UPnP policy, MAC, Wake-on-LAN, timeline, regression, watchlist, pinned baseline, port inspector, profile safety, backup, restore, envelope, CSV, snapshot, theme, accessibility, onboarding, empty-state and signal-health checks.")
+    // --- duplicate review detection and manual safe merge ---
+    val dupBase = Inventory.create("dup", "Dup")
+    check(Duplicates.hints(dupBase, 0).isEmpty())
+    val cameraOld = Announcement(
+        "Camera-Hub",
+        "_http._tcp.",
+        "192.0.2.10",
+        source = "Router DNS",
+        identity = "Camera-Hub",
+        mac = "AA:BB:CC:DD:EE:01"
+    )
+    val dupOld = Inventory.append(dupBase, listOf(cameraOld), 100, null, null)
+    check(Duplicates.hints(dupOld, 0).isEmpty())
+    val officeCam = Announcement(
+        "Office-Cam",
+        "_http._tcp.",
+        "192.0.2.10",
+        source = "Router DNS",
+        identity = "Office-Cam",
+        mac = "AA:BB:CC:DD:EE:01"
+    )
+    val dupSplit = Inventory.append(dupOld, listOf(officeCam), 200, null, null)
+    val splitHints = Duplicates.hints(dupSplit, 0)
+    check(splitHints.size == 1)
+    check(splitHints.single() == DuplicateHint("d2", "d1", Duplicates.REASON_IP_MAC))
+    check(Duplicates.describe(Duplicates.REASON_IP_MAC) == "same IP and MAC")
+    // Never auto-merged: both devices remain until the user chooses.
+    check(dupSplit.getJSONObject("devices").has("d1") && dupSplit.getJSONObject("devices").has("d2"))
+    val splitRows = Inventory.compare(dupSplit, 0, 1)
+    check(splitRows.any { it.data.getString("id") == "d2" && it.status == "New" })
+    check(splitRows.any { it.data.getString("id") == "d1" && it.status == "Not seen" })
+    check(Duplicates.hints(dupSplit, 1).isEmpty())
+    check(Duplicates.deviceName(dupSplit, "d2", 0) == "Office-Cam")
+    check(Duplicates.deviceName(dupSplit, "d1", 0) == "Camera-Hub")
+
+    // Weak/generic names and ordinary IP reuse must not raise hints.
+    val genericOld = Inventory.append(
+        Inventory.create("gen", "Gen"),
+        listOf(Announcement("Device", "_http._tcp.", "192.0.2.30", source = "Router DNS", identity = "Device")),
+        10,
+        null,
+        null
+    )
+    val genericNew = Inventory.append(
+        genericOld,
+        listOf(Announcement("Device", "_ipp._tcp.", "192.0.2.30", source = "Router DNS", identity = "Device")),
+        20,
+        null,
+        null
+    )
+    check(Duplicates.hints(genericNew, 0).isEmpty())
+    val routerOld = Inventory.append(
+        Inventory.create("router", "Router"),
+        listOf(Announcement("Router", "_http._tcp.", "192.0.2.31", source = "Router DNS", identity = "Router")),
+        10,
+        null,
+        null
+    )
+    val routerNew = Inventory.append(
+        routerOld,
+        listOf(Announcement("Router", "_ipp._tcp.", "192.0.2.31", source = "Router DNS", identity = "Router")),
+        20,
+        null,
+        null
+    )
+    check(Duplicates.hints(routerNew, 0).isEmpty())
+    val reuseOld = Inventory.append(
+        Inventory.create("reuse", "Reuse"),
+        listOf(Announcement("Printer-A", "_http._tcp.", "192.0.2.40", source = "Router DNS", identity = "Printer-A")),
+        10,
+        null,
+        null
+    )
+    val reuseNew = Inventory.append(
+        reuseOld,
+        listOf(Announcement("Laptop", "_http._tcp.", "192.0.2.40", source = "Router DNS", identity = "Laptop")),
+        20,
+        null,
+        null
+    )
+    check(Duplicates.hints(reuseNew, 0).isEmpty())
+    check(!Duplicates.isDistinctiveName("Device") && !Duplicates.isDistinctiveName("Router") &&
+        !Duplicates.isDistinctiveName("  ") && !Duplicates.isDistinctiveName("media device"))
+    check(Duplicates.isDistinctiveName("Camera-Hub"))
+
+    // Ambiguous identity keys: two devices own the key, so a third observation creates a new device.
+    val ambScan1 = Inventory.append(
+        Inventory.create("amb", "Amb"),
+        listOf(
+            Announcement("SharedCam", "_http._tcp.", "192.0.2.51", source = "mDNS", identity = "SharedCam"),
+            Announcement("SharedCam", "_http._tcp.", "192.0.2.52", source = "mDNS", identity = "SharedCam")
+        ),
+        100,
+        null,
+        null
+    )
+    check(ambScan1.getJSONObject("devices").length() == 2)
+    val ambScan2 = Inventory.append(
+        ambScan1,
+        listOf(Announcement("SharedCam", "_http._tcp.", "192.0.2.53", source = "mDNS", identity = "SharedCam")),
+        200,
+        null,
+        null
+    )
+    check(ambScan2.getJSONObject("devices").length() == 3)
+    val ambHints = Duplicates.hints(ambScan2, 0)
+    check(ambHints.size == 2)
+    check(ambHints.all { it.newId == "d3" && it.reason == Duplicates.REASON_SHARED_KEY })
+    check(ambHints.map { it.existingId }.toSet() == setOf("d1", "d2"))
+    check(Duplicates.describe(Duplicates.REASON_SHARED_KEY) == "shared service key")
+
+    // Keys evicted by the per-device identity cap are still recognized from older scan rows.
+    var evictProfile = Inventory.create("evict", "Evict")
+    for (round in 1..22) {
+        evictProfile = Inventory.append(
+            evictProfile,
+            listOf(
+                Announcement("Stable", "_http._tcp.", "192.0.2.60", source = "mDNS", identity = "Stable"),
+                Announcement("Service$round", "_ipp._tcp.", "192.0.2.60", source = "mDNS", identity = "Service$round")
+            ),
+            100L + round,
+            null,
+            null
+        )
+    }
+    val evictDevice = evictProfile.getJSONObject("devices").getJSONObject("d1")
+    val evictKeys = evictDevice.getJSONArray("keys")
+    check(evictKeys.length() == 20)
+    check(!evictKeys.toString().contains("\"Service1\""))
+    val evictedKeyBack = Inventory.append(
+        evictProfile,
+        listOf(Announcement("Service1", "_ipp._tcp.", "192.0.2.61", source = "mDNS", identity = "Service1")),
+        300,
+        null,
+        null
+    )
+    check(evictedKeyBack.getJSONObject("devices").has("d2"))
+    val evictHints = Duplicates.hints(evictedKeyBack, 0)
+    check(evictHints.size == 1 && evictHints.single().newId == "d2" &&
+        evictHints.single().existingId == "d1" && evictHints.single().reason == Duplicates.REASON_SHARED_KEY)
+
+    // Legacy scan rows without stored keys fall back to type + name when detecting eviction.
+    val legacyKeys = JSONArray()
+    for (round in 1..20) legacyKeys.put("[\"_x._tcp\",\"k$round\"]")
+    val legacyEvictDevice = testDevice("d1", 1, 1).put("keys", legacyKeys)
+    val legacyEvictRow = testRow("d1", "OldPrinter", "192.0.2.70", "Printer")
+        .put("types", JSONArray().put("_http._tcp"))
+    val legacyEvictProfile = testProfile(
+        "legacy-evict",
+        JSONObject().put("d1", legacyEvictDevice),
+        testScan(1, legacyEvictRow)
+    )
+    check(Duplicates.hints(legacyEvictProfile, 0).isEmpty())
+    val legacyEvictNext = Inventory.append(
+        legacyEvictProfile,
+        listOf(Announcement("OldPrinter", "_http._tcp.", "192.0.2.71", source = "mDNS", identity = "OldPrinter")),
+        2,
+        null,
+        null
+    )
+    val legacyEvictHints = Duplicates.hints(legacyEvictNext, 0)
+    check(legacyEvictHints.size == 1 && legacyEvictHints.single().newId == "d2" &&
+        legacyEvictHints.single().existingId == "d1" &&
+        legacyEvictHints.single().reason == Duplicates.REASON_SHARED_KEY)
+
+    // Dismissal is persistent, canonical and symmetric; hints never reappear for that pair.
+    val dismissed = Duplicates.dismiss(dupSplit, "d2", "d1")
+    check(Duplicates.hints(dismissed, 0).isEmpty())
+    check(Duplicates.hints(dupSplit, 0).size == 1)
+    check(dismissed.getJSONArray(Duplicates.DISMISSALS).length() == 1)
+    check(dismissed.getJSONArray(Duplicates.DISMISSALS).getString(0) == "d1|d2")
+    check(Duplicates.isDismissed(dismissed, "d1", "d2") && Duplicates.isDismissed(dismissed, "d2", "d1"))
+    val reverseDismiss = Duplicates.dismiss(dupSplit, "d1", "d2")
+    check(reverseDismiss.getJSONArray(Duplicates.DISMISSALS).getString(0) == "d1|d2")
+    val afterDismissScan = Inventory.append(dismissed, listOf(officeCam), 250, null, null)
+    check(afterDismissScan.getJSONArray(Duplicates.DISMISSALS).getString(0) == "d1|d2")
+    check(Duplicates.hints(afterDismissScan, 0).isEmpty())
+    check(Duplicates.hints(afterDismissScan, 1).isEmpty())
+
+    // Manual merge keeps survivor fields, fills empty fields, unions keys and rewrites history rows.
+    val mergeSource = JSONObject(dupSplit.toString())
+    val mergeD1 = mergeSource.getJSONObject("devices").getJSONObject("d1")
+    mergeD1.put("label", "Camera-Hub").put("note", "Hallway").put("first", 100L).put("last", 150L)
+    val mergeD2 = mergeSource.getJSONObject("devices").getJSONObject("d2")
+    mergeD2
+        .put("icon", "Media")
+        .put("note", "Back porch")
+        .put("vendor", "Example Cam")
+        .put("first", 200L)
+        .put("last", 300L)
+        .put("watch", true)
+    val mergeForward = Duplicates.merge(mergeSource, "d1", "d2")
+    val mergeBackward = Duplicates.merge(mergeSource, "d2", "d1")
+    check(mergeForward.changed && mergeForward.survivorId == "d1" && mergeForward.absorbedId == "d2")
+    check(mergeBackward.changed && mergeBackward.survivorId == "d1" && mergeBackward.absorbedId == "d2")
+    check(mergeForward.profile.toString() == mergeBackward.profile.toString())
+    check(mergeSource.getJSONObject("devices").has("d2"))
+    check(mergeSource.getJSONArray("scans").getJSONObject(0).getJSONArray("rows").getJSONObject(0)
+        .getString("id") == "d2")
+    val mergedProfile = mergeForward.profile
+    check(mergedProfile.getJSONObject("devices").length() == 1)
+    val mergedDevice = mergedProfile.getJSONObject("devices").getJSONObject("d1")
+    check(mergedDevice.getString("label") == "Camera-Hub")
+    check(mergedDevice.getString("icon") == "Media")
+    check(mergedDevice.getString("note") == "Hallway\nBack porch")
+    check(mergedDevice.getString("mac") == "AA:BB:CC:DD:EE:01")
+    check(mergedDevice.getString("vendor") == "Example Cam")
+    check(mergedDevice.getLong("first") == 100L && mergedDevice.getLong("last") == 300L)
+    check(mergedDevice.getBoolean("watch"))
+    val mergedKeys = mergedDevice.getJSONArray("keys")
+    check(mergedKeys.length() == 2)
+    check(mergedKeys.toString().contains("Camera-Hub") && mergedKeys.toString().contains("Office-Cam"))
+    val mergedCompare = Inventory.compare(mergedProfile, 0, 1)
+    check(mergedCompare.size == 1)
+    check(mergedCompare.single().data.getString("id") == "d1")
+    check(mergedCompare.single().status == "Seen")
+    check(Duplicates.hints(mergedProfile, 0).isEmpty())
+    val mergedScans = mergedProfile.getJSONArray("scans")
+    for (scanIndex in 0 until mergedScans.length()) {
+        val rows = mergedScans.getJSONObject(scanIndex).getJSONArray("rows")
+        for (rowIndex in 0 until rows.length()) {
+            check(rows.getJSONObject(rowIndex).getString("id") == "d1")
+        }
+    }
+
+    // Reverse/no-op cases: labelled newer device wins, repeated merges are idempotent.
+    val labelledNew = JSONObject(dupSplit.toString())
+    labelledNew.getJSONObject("devices").getJSONObject("d2").put("label", "Office-Cam")
+    val labelledMerge = Duplicates.merge(labelledNew, "d1", "d2")
+    check(labelledMerge.changed && labelledMerge.survivorId == "d2" && labelledMerge.absorbedId == "d1")
+    check(labelledMerge.profile.getJSONObject("devices").getJSONObject("d2").getString("label") == "Office-Cam")
+    check(labelledMerge.profile.getJSONObject("devices").length() == 1)
+    val labelledCompare = Inventory.compare(labelledMerge.profile, 0, 1)
+    check(labelledCompare.size == 1 && labelledCompare.single().status == "Seen")
+    check(Duplicates.survivorId(labelledNew, "d1", "d2") == "d2")
+    check(Duplicates.survivorId(labelledNew, "d2", "d1") == "d2")
+    val repeatMerge = Duplicates.merge(mergedProfile, "d1", "d2")
+    check(!repeatMerge.changed && repeatMerge.survivorId == "d1")
+    check(repeatMerge.profile.toString() == mergedProfile.toString())
+    val reversedRepeat = Duplicates.merge(mergedProfile, "d2", "d1")
+    check(!reversedRepeat.changed && reversedRepeat.survivorId == "d1")
+    val sameMerge = Duplicates.merge(mergedProfile, "d1", "d1")
+    check(!sameMerge.changed && sameMerge.error != null)
+    check(sameMerge.profile.toString() == mergedProfile.toString())
+    val missingMerge = Duplicates.merge(mergedProfile, "d9", "d8")
+    check(!missingMerge.changed && missingMerge.error != null)
+    check(missingMerge.profile.toString() == mergedProfile.toString())
+
+    // --- About this build metadata, fingerprints and update identity ---
+    val expectedQa = "05:6F:3A:4F:73:AD:67:EC:C5:A9:28:B9:C2:29:AA:B0:3D:EC:EB:2B:9E:DE:90:06:30:D7:73:D9:D2:59:CF:75"
+    check(BuildInfo.normalizeFingerprint(expectedQa) == expectedQa)
+    check(BuildInfo.normalizeFingerprint(expectedQa.lowercase().replace(":", "")) == expectedQa)
+    check(BuildInfo.normalizeFingerprint(" " + expectedQa.lowercase() + " ") == expectedQa)
+    check(BuildInfo.normalizeFingerprint("") == "")
+    check(BuildInfo.normalizeFingerprint(null) == "")
+    check(BuildInfo.normalizeFingerprint("not-a-fingerprint") == "")
+    check(BuildInfo.normalizeFingerprint("00:11") == "")
+    check(BuildInfo.certificateFingerprint(ByteArray(0)) ==
+        "E3:B0:C4:42:98:FC:1C:14:9A:FB:F4:C8:99:6F:B9:24:27:AE:41:E4:64:9B:93:4C:A4:95:99:1B:78:52:B8:55")
+    check(BuildInfo.certificateFingerprint("abc".toByteArray(Charsets.UTF_8)) ==
+        "BA:78:16:BF:8F:01:CF:EA:41:41:40:DE:5D:AE:22:23:B0:03:61:A3:96:17:7A:9C:B4:10:FF:61:F2:00:15:AD")
+    check(BuildInfo.signingStatus(expectedQa, expectedQa.lowercase().replace(":", "")) == SigningStatus.VERIFIED)
+    check(SigningStatus.VERIFIED.label == "Verified match")
+    val otherFingerprint = "00".repeat(32).chunked(2).joinToString(":")
+    check(BuildInfo.signingStatus(otherFingerprint, expectedQa) == SigningStatus.MISMATCH)
+    check(SigningStatus.MISMATCH.label == "Different signature")
+    check(BuildInfo.signingStatus(otherFingerprint, "") == SigningStatus.UNCONFIGURED)
+    check(BuildInfo.signingStatus(otherFingerprint, null) == SigningStatus.UNCONFIGURED)
+    check(BuildInfo.signingStatus(otherFingerprint, "malformed") == SigningStatus.UNCONFIGURED)
+    check(SigningStatus.UNCONFIGURED.label == "Expected signature not set")
+    check(BuildInfo.signingStatus("", expectedQa) == SigningStatus.UNAVAILABLE)
+    check(BuildInfo.signingStatus(null, expectedQa) == SigningStatus.UNAVAILABLE)
+    check(SigningStatus.UNAVAILABLE.label == "Signature unavailable")
+    val aboutVerified = BuildInfo.about(
+        "0.1.7",
+        8L,
+        "abc1234",
+        "2026-12-16T12:00:00Z",
+        expectedQa.lowercase(),
+        expectedQa
+    )
+    check(aboutVerified.versionName == "0.1.7" && aboutVerified.versionCode == "8")
+    check(aboutVerified.commit == "abc1234" && aboutVerified.timestamp == "2026-12-16T12:00:00Z")
+    check(aboutVerified.installedSignature == expectedQa && aboutVerified.expectedSignature == expectedQa)
+    check(aboutVerified.status == SigningStatus.VERIFIED)
+    check(BuildInfo.statusDescription(SigningStatus.VERIFIED).contains("matches"))
+    val aboutFallback = BuildInfo.about("", null, "", null, null, "")
+    check(aboutFallback.versionName == BuildInfo.UNAVAILABLE)
+    check(aboutFallback.versionCode == BuildInfo.UNAVAILABLE)
+    check(aboutFallback.commit == BuildInfo.UNAVAILABLE && aboutFallback.timestamp == BuildInfo.UNAVAILABLE)
+    check(aboutFallback.installedSignature == BuildInfo.UNAVAILABLE)
+    check(aboutFallback.expectedSignature == BuildInfo.NOT_CONFIGURED)
+    check(aboutFallback.status == SigningStatus.UNCONFIGURED)
+    val aboutMismatch = BuildInfo.about(
+        "0.1.7",
+        8L,
+        "Unavailable",
+        "Unavailable",
+        otherFingerprint,
+        expectedQa
+    )
+    check(aboutMismatch.status == SigningStatus.MISMATCH)
+    check(aboutMismatch.installedSignature == otherFingerprint)
+    check(BuildInfo.entryDescription("0.1.7") == "About this build, version 0.1.7")
+    check(BuildInfo.entryDescription("") == "About this build")
+    check(BuildInfo.UPDATE_IDENTITY_EXPLANATION.contains("different signature"))
+    check(BuildInfo.UPDATE_IDENTITY_EXPLANATION.contains("no network or auto-update calls"))
+    check(BuildInfo.SIGNING_CAVEAT.contains("does not prove authenticity"))
+
+    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence, filter, enrichment, UPnP policy, MAC, Wake-on-LAN, timeline, regression, watchlist, pinned baseline, port inspector, profile safety, backup, restore, envelope, CSV, snapshot, theme, accessibility, onboarding, empty-state, signal-health, duplicate-review, manual-merge and About-build checks.")
 }
 
 private fun BackupParse.errorOrNull(): BackupError? = (this as? BackupParse.Failure)?.error

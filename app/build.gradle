@@ -1,5 +1,31 @@
 plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' version '2.1.21' }
 
+def quoteBuildValue = { String value -> '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"' }
+
+def buildCommit = 'Unavailable'
+try {
+    def process = ['git', 'rev-parse', '--short', 'HEAD'].execute(null, rootProject.projectDir)
+    def output = process.in.text.trim()
+    if (process.waitFor() == 0 && !output.isEmpty()) buildCommit = output
+} catch (Exception ignored) {
+    buildCommit = 'Unavailable'
+}
+
+def buildTimestamp = 'Unavailable'
+try {
+    def format = new java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US)
+    format.timeZone = java.util.TimeZone.getTimeZone('UTC')
+    buildTimestamp = format.format(new java.util.Date())
+} catch (Exception ignored) {
+    buildTimestamp = 'Unavailable'
+}
+
+def expectedSigning = '05:6F:3A:4F:73:AD:67:EC:C5:A9:28:B9:C2:29:AA:B0:3D:EC:EB:2B:9E:DE:90:06:30:D7:73:D9:D2:59:CF:75'
+def signingProperty = project.findProperty('lanblikExpectedSigningSha256') ?: System.getenv('LANBLIK_EXPECTED_SIGNING_SHA256')
+if (signingProperty != null && signingProperty.toString().trim()) {
+    expectedSigning = signingProperty.toString().trim()
+}
+
 android {
     namespace 'be.lanblik.app'
     compileSdk 36
@@ -9,7 +35,11 @@ android {
         targetSdk 36
         versionCode 8
         versionName '0.1.7'
+        buildConfigField 'String', 'BUILD_COMMIT', quoteBuildValue(buildCommit)
+        buildConfigField 'String', 'BUILD_TIMESTAMP', quoteBuildValue(buildTimestamp)
+        buildConfigField 'String', 'EXPECTED_SIGNING_SHA256', quoteBuildValue(expectedSigning)
     }
+    buildFeatures { buildConfig true }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17

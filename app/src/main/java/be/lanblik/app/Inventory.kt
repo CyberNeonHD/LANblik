@@ -101,6 +101,9 @@ object Inventory {
     ): JSONObject {
         val profile = JSONObject(old.toString())
         val devices = profile.optJSONObject("devices") ?: JSONObject().also { profile.put("devices", it) }
+        val priorDeviceIds = devices.keys().asSequence().toSet()
+        val priorScans = scanObjects(profile)
+        val dismissed = Duplicates.dismissalSet(profile)
         val known = existingKeys(devices)
         val groups = groupObservations(observations)
 
@@ -123,6 +126,16 @@ object Inventory {
 
         // Devices no longer present in any retained scan and without user data are dropped.
         dropUnusedDevices(devices, scans)
+
+        val retainedIds = devices.keys().asSequence().toSet()
+        val hints = Duplicates.detectCandidates(
+            priorDeviceIds = priorDeviceIds,
+            priorScans = priorScans,
+            currentRows = rowObjects(scan),
+            devices = devices,
+            dismissed = dismissed
+        ).filter { it.newId in retainedIds && it.existingId in retainedIds }
+        if (hints.isNotEmpty()) scan.put(Duplicates.SCAN_HINTS, Duplicates.encodeHints(hints))
         return profile.put("scans", JSONArray(scans))
     }
 
@@ -216,6 +229,7 @@ object Inventory {
             .put("types", JSONArray(group.map { it.type }.distinct()))
             .put("kind", primary.kind.ifEmpty { kind(primary.type) })
             .put("sources", JSONArray(sources))
+            .put("keys", JSONArray(keys.distinct()))
         identity.writeTo(row, onlyMissing = false)
         return row
     }

@@ -14,11 +14,36 @@ function Check-Result {if($LASTEXITCODE -ne 0){throw "Build failed $LASTEXITCODE
 $src="app\src\main"
 $out="build\sdk-"+[guid]::NewGuid().ToString("N")
 New-Item -ItemType Directory -Force "$out\classes", "$out\dex", "build\apk" | Out-Null
+$buildCommit='Unavailable'
+try {
+  $gitOutput = & git -C $PSScriptRoot rev-parse --short HEAD 2>$null
+  if($LASTEXITCODE -eq 0 -and $gitOutput){ $first=@($gitOutput)[0]; if($first){ $buildCommit=$first.ToString().Trim() } }
+} catch { $buildCommit='Unavailable' }
+$buildTimestamp='Unavailable'
+try { $buildTimestamp=[DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } catch { $buildTimestamp='Unavailable' }
+$expectedSigning='05:6F:3A:4F:73:AD:67:EC:C5:A9:28:B9:C2:29:AA:B0:3D:EC:EB:2B:9E:DE:90:06:30:D7:73:D9:D2:59:CF:75'
+if($env:LANBLIK_EXPECTED_SIGNING_SHA256){ $candidate=$env:LANBLIK_EXPECTED_SIGNING_SHA256.Trim(); if($candidate){ $expectedSigning=$candidate } }
+$generated="$out\generated\BuildConfig.kt"
+New-Item -ItemType Directory -Force "$out\generated" | Out-Null
+$escapedCommit=$buildCommit.Replace('\','\\').Replace('"','\"')
+$escapedTimestamp=$buildTimestamp.Replace('\','\\').Replace('"','\"')
+$escapedExpected=$expectedSigning.Replace('\','\\').Replace('"','\"')
+$buildConfig = @"
+package be.lanblik.app
+
+object BuildConfig {
+    const val BUILD_COMMIT = "$escapedCommit"
+    const val BUILD_TIMESTAMP = "$escapedTimestamp"
+    const val EXPECTED_SIGNING_SHA256 = "$escapedExpected"
+}
+"@
+Set-Content -LiteralPath $generated -Value $buildConfig -Encoding utf8
 (Get-Content "$src\AndroidManifest.xml" -Raw).Replace('<manifest xmlns','<manifest package="be.lanblik.app" xmlns') | Set-Content -LiteralPath "$out\manifest.xml" -Encoding utf8
 aapt2 compile --dir "$src\res" -o "$out\res.zip";Check-Result
 aapt2 link -I "$jar" --manifest "$out\manifest.xml" --min-sdk-version 33 --target-sdk-version 36 --version-code 8 --version-name 0.1.7 -o "$out\base.apk" "$out\res.zip";Check-Result
 $compiler=Join-Path $env:ProgramFiles "Android\Android Studio\plugins\Kotlin\kotlinc"
-& "$compiler\bin\kotlinc.bat" -jvm-target 17 -classpath "$jar" -d "$out\classes" (Get-ChildItem "$src\java" -Recurse -Filter *.kt).FullName
+$sources = @((Get-ChildItem "$src\java" -Recurse -Filter *.kt).FullName) + @($generated)
+& "$compiler\bin\kotlinc.bat" -jvm-target 17 -classpath "$jar" -d "$out\classes" $sources
 Check-Result
 jar cf "$out\code.jar" -C "$out\classes" .;Check-Result
 d8.bat --min-api 33 --lib "$jar" --output "$out\dex" "$out\code.jar" "$compiler\lib\kotlin-stdlib.jar";Check-Result
@@ -32,4 +57,3 @@ aapt dump badging $apk | Select-Object -First 17
 $env:Path=$priorPath
 Pop-Location
 }
-

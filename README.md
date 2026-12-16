@@ -77,8 +77,10 @@ The delivered APK was built with build-sdk.ps1 using the offline SDK tools, Kotl
 - snapshot default redaction, opt-in IP/MAC, empty/no-scan states, line formatting and length cap
 - light/dark palette selection, night-mode detection and body-text/badge contrast checks
 - onboarding step content and dismissal state, empty-state selection and action mapping, signal rating thresholds, and sparkline trend/gap/bounds handling for 0, 1, 2 and many scans
+- duplicate review hints, ambiguous keys, identity-cap eviction, dismissal and manual merge preservation/idempotency
+- About build metadata fallbacks, signing-certificate SHA-256 normalization and verified/mismatch/unconfigured statuses
 
-The suite uses `Inventory.kt`, `DnsPacket.kt`, `Vendor.kt`, `Diagnostics.kt`, `DeviceIdentity.kt`, `UpnpPolicy.kt`, `WakeOnLan.kt`, `ProfileSafety.kt`, `ProfileBackups.kt`, `BackupFiles.kt`, `DeviceSnapshot.kt`, `PortInspector.kt`, `Experience.kt`, `NetworkHealth.kt` and `Theme.kt`, so compile those files together, with an `org.json` library on the classpath (`org.json:json:20250517`), and run the `be.lanblik.app.InventoryCheckKt` main class:
+The suite uses `Inventory.kt`, `DnsPacket.kt`, `Vendor.kt`, `Diagnostics.kt`, `DeviceIdentity.kt`, `UpnpPolicy.kt`, `WakeOnLan.kt`, `ProfileSafety.kt`, `ProfileBackups.kt`, `BackupFiles.kt`, `DeviceSnapshot.kt`, `PortInspector.kt`, `Experience.kt`, `NetworkHealth.kt`, `Theme.kt`, `DeviceDuplicates.kt` and `BuildInfo.kt`, so compile those files together, with an `org.json` library on the classpath (`org.json:json:20250517`), and run the `be.lanblik.app.InventoryCheckKt` main class:
 
 Example:
 ```sh
@@ -98,7 +100,9 @@ kotlinc -jvm-target 17 -include-runtime -classpath json-20250517.jar \
   app/src/main/java/be/lanblik/app/PortInspector.kt \
   app/src/main/java/be/lanblik/app/Experience.kt \
   app/src/main/java/be/lanblik/app/NetworkHealth.kt \
-  app/src/main/java/be/lanblik/app/Theme.kt
+  app/src/main/java/be/lanblik/app/Theme.kt \
+  app/src/main/java/be/lanblik/app/DeviceDuplicates.kt \
+  app/src/main/java/be/lanblik/app/BuildInfo.kt
 
 java -cp "test.jar:json-20250517.jar" be.lanblik.app.InventoryCheckKt
 ```

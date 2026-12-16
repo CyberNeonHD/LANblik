@@ -93,7 +93,11 @@ class MainActivity : Activity() {
         val produce: () -> String
     )
 
-    private data class MenuAction(val label: String, val action: () -> Unit)
+    private data class MenuAction(
+        val label: String,
+        val description: String? = null,
+        val action: () -> Unit
+    )
 
     /** 0 = Overview, 1 = Devices, 2 = History, 3 = Wi-Fi. */
     private var tab = 0
@@ -481,6 +485,7 @@ class MainActivity : Activity() {
         }
 
         watchBanner(current)
+        duplicateReviewCard(current, 0)
         label(content, "Last scan", 20, ink, bold = true).isAccessibilityHeading = true
         label(content, stamp(latest.optLong("at", 0L)))
         val compareBase = comparisonBase(current, 0)
@@ -1440,6 +1445,10 @@ class MainActivity : Activity() {
         if (profiles.isNotEmpty()) actions += MenuAction("Export all profiles") { exportAllProfiles() }
         if (current != null) actions += MenuAction("Export devices as CSV") { exportCsv() }
         actions += MenuAction("Import backup") { importBackup() }
+        actions += MenuAction(
+            BuildInfo.ENTRY_TITLE,
+            description = BuildInfo.entryDescription(installedApk().versionName)
+        ) { showAboutBuild() }
 
         val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
         dialogHeader(view, "Network profiles")
@@ -1454,7 +1463,7 @@ class MainActivity : Activity() {
                 minimumHeight = dp(48)
                 isClickable = true
                 isFocusable = true
-                contentDescription = action.label
+                contentDescription = action.description ?: action.label
                 background = RippleDrawable(rippleColor, pill(surface), null)
                 setOnClickListener {
                     dialog.dismiss()
@@ -2598,6 +2607,7 @@ class MainActivity : Activity() {
             }
         }
         shareSnapshotEntry(hasScan = true)
+        duplicateReviewCard(current, index)
 
         val search = EditText(this).apply {
             hint = "Search name or IP"
@@ -3454,6 +3464,225 @@ class MainActivity : Activity() {
             }
         }
         button(content, "Open Wi-Fi settings") { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+        button(
+            content,
+            BuildInfo.ENTRY_TITLE,
+            accent = false,
+            description = BuildInfo.entryDescription(installedApk().versionName)
+        ) { showAboutBuild() }
+    }
+
+    // ----------------------------------------------------- duplicate review
+
+    private fun duplicateReviewCard(profileJson: JSONObject, scanIndex: Int) {
+        val hints = Duplicates.hints(profileJson, scanIndex)
+        if (hints.isEmpty()) return
+        val card = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val heading = label(card, "Possibly the same device", 15, ink, bold = true)
+        heading.isAccessibilityHeading = true
+        val trust = label(
+            card,
+            "Merging is always manual — LANblik never merges automatically.",
+            12,
+            muted
+        )
+        trust.setLineSpacing(dp(2).toFloat(), 1f)
+
+        for (hint in hints) {
+            val newName = Duplicates.deviceName(profileJson, hint.newId, scanIndex)
+            val existingName = Duplicates.deviceName(profileJson, hint.existingId, scanIndex)
+            val sentence = "\u201C$newName (New)\u201D looks like \u201C$existingName (Not seen)\u201D — " +
+                Duplicates.describe(hint.reason) +
+                ". Merge keeps labels, notes and history."
+            val text = label(card, sentence, 13, ink)
+            text.setLineSpacing(dp(2).toFloat(), 1f)
+            text.contentDescription = sentence
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            card.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+            dialogButton(
+                actions,
+                "Merge",
+                accent = true,
+                description = "Merge $newName into $existingName"
+            ) { confirmMergeDuplicate(profileJson, hint) }
+            dialogButton(
+                actions,
+                "Not the same device",
+                accent = false,
+                description = "Not the same device: $newName and $existingName"
+            ) {
+                val updated = Duplicates.dismiss(profileJson, hint.newId, hint.existingId)
+                if (persist(updated)) {
+                    val message = "Recorded as different devices."
+                    notice(message)
+                    announce(message)
+                    render()
+                }
+            }
+        }
+    }
+
+    private fun confirmMergeDuplicate(profileJson: JSONObject, hint: DuplicateHint) {
+        val plan = Duplicates.merge(profileJson, hint.newId, hint.existingId)
+        if (!plan.changed) {
+            val message = plan.error ?: "Already merged."
+            notice(message)
+            announce(message)
+            render()
+            return
+        }
+        val survivorName = Duplicates.deviceName(profileJson, plan.survivorId)
+        val absorbedName = Duplicates.deviceName(profileJson, plan.absorbedId)
+        messageDialog(
+            title = "Merge $absorbedName into $survivorName?",
+            message = "Labels, notes and history are kept. This can't be undone.",
+            positiveLabel = "Merge",
+            negativeLabel = "Cancel",
+            onPositive = {
+                val result = Duplicates.merge(profileJson, hint.newId, hint.existingId)
+                if (!result.changed) {
+                    val message = result.error ?: "Already merged."
+                    notice(message)
+                    announce(message)
+                    render()
+                } else if (persist(result.profile)) {
+                    val keptName = Duplicates.deviceName(result.profile, result.survivorId)
+                    val message = "Merged — history kept on $keptName."
+                    notice(message)
+                    announce(message)
+                    render()
+                }
+            }
+        )
+    }
+
+    // --------------------------------------------------------- about build
+
+    private data class InstalledApk(
+        val versionName: String,
+        val versionCode: Long?,
+        val signingSha256: String
+    )
+
+    private fun installedApk(): InstalledApk {
+        return try {
+            val flags = PackageManager.PackageInfoFlags.of(
+                PackageManager.GET_SIGNING_CERTIFICATES.toLong()
+            )
+            val info = packageManager.getPackageInfo(packageName, flags)
+            val signingInfo = info.signingInfo
+            val signers = signingInfo?.apkContentsSigners ?: signingInfo?.signingCertificateHistory
+            val certificate = signers?.firstOrNull()?.toByteArray()
+            InstalledApk(
+                versionName = info.versionName.orEmpty(),
+                versionCode = info.longVersionCode,
+                signingSha256 = certificate?.let { BuildInfo.certificateFingerprint(it) }.orEmpty()
+            )
+        } catch (e: Exception) {
+            InstalledApk("", null, "")
+        }
+    }
+
+    private fun showAboutBuild() {
+        val apk = installedApk()
+        val info = BuildInfo.about(
+            versionName = apk.versionName,
+            versionCode = apk.versionCode,
+            commit = BuildConfig.BUILD_COMMIT,
+            timestamp = BuildConfig.BUILD_TIMESTAMP,
+            installedSignature = apk.signingSha256,
+            expectedSignature = BuildConfig.EXPECTED_SIGNING_SHA256
+        )
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        dialogHeader(view, BuildInfo.ENTRY_TITLE, "Version and update identity on this device.")
+
+        val (badgeColor, badgeTextColor) = when (info.status) {
+            SigningStatus.VERIFIED -> seenBadge to seenText
+            SigningStatus.MISMATCH -> returnedBadge to returnedText
+            else -> absentBadge to absentText
+        }
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+        }
+        val statusBadge = badge(info.status.label, badgeColor, badgeTextColor)
+        statusBadge.contentDescription = "Signing identity check, ${info.status.label}"
+        statusRow.addView(statusBadge)
+        val statusLine = TextView(this).apply {
+            text = BuildInfo.statusDescription(info.status)
+            textSize = 13f
+            setTextColor(ink)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(dp(10), 0, 0, 0)
+        }
+        statusRow.addView(statusLine, LinearLayout.LayoutParams(0, -2, 1f))
+        view.addView(statusRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+
+        val card = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+        }
+        view.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        detailRow(card, "Version name", info.versionName)
+        detailRow(card, "Version code", info.versionCode)
+        detailRow(card, "Build commit", info.commit)
+        detailRow(card, "Build timestamp", info.timestamp)
+
+        val installedView = detailRow(card, "Installed SHA-256", info.installedSignature)
+        styleFingerprintValue(installedView)
+        if (info.status != SigningStatus.UNAVAILABLE) {
+            installedView.isClickable = true
+            installedView.isFocusable = true
+            installedView.minimumHeight = dp(48)
+            installedView.gravity = Gravity.CENTER_VERTICAL
+            installedView.contentDescription =
+                "Installed signing certificate SHA-256, ${info.installedSignature}. Double tap to copy."
+            installedView.setOnClickListener {
+                copyText(
+                    "Signing certificate SHA-256",
+                    info.installedSignature,
+                    "Fingerprint copied."
+                )
+            }
+        }
+        val expectedView = detailRow(card, "Expected SHA-256", info.expectedSignature)
+        styleFingerprintValue(expectedView)
+
+        val explanation = TextView(this).apply {
+            text = BuildInfo.UPDATE_IDENTITY_EXPLANATION
+            textSize = 13f
+            setTextColor(ink)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(12), 0, 0)
+        }
+        view.addView(explanation)
+        val caveat = TextView(this).apply {
+            text = BuildInfo.SIGNING_CAVEAT
+            textSize = 13f
+            setTextColor(muted)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(8), 0, 0)
+        }
+        view.addView(caveat)
+
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        dialogButton(actions, "Close", accent = true) { dialog.dismiss() }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
+    }
+
+    private fun styleFingerprintValue(value: TextView) {
+        value.typeface = Typeface.MONOSPACE
+        value.textSize = 13f
+        value.setLineSpacing(dp(1).toFloat(), 1f)
     }
 
     // ------------------------------------------------------------ navigation
