@@ -3943,14 +3943,14 @@ class MainActivity : Activity() {
     }
 
     private fun styleDialog(dialog: AlertDialog) {
-        dialog.setOnShowListener {
-            dialog.window?.let { window ->
-                window.setBackgroundDrawable(panel(surface, 24))
-                val width = minOf(resources.displayMetrics.widthPixels - dp(32), dp(460))
-                    .coerceAtLeast(dp(280))
-                window.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
-                window.setDimAmount(0.45f)
-            }
+        dialog.window?.let { window ->
+            window.decorView
+            window.setBackgroundDrawable(panel(surface, 24))
+            val width = minOf(resources.displayMetrics.widthPixels - dp(32), dp(460))
+                .coerceAtLeast(dp(280))
+            window.setGravity(Gravity.CENTER)
+            window.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
+            window.setDimAmount(0.45f)
         }
         dialog.show()
     }

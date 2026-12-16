@@ -1983,7 +1983,22 @@ fun main() {
     check(aboutMalformedExpected.expectedSignature == BuildInfo.NOT_CONFIGURED)
     check(aboutMalformedExpected.installedSignature == expectedQa)
 
-    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence, filter, enrichment, UPnP policy, MAC, Wake-on-LAN, timeline, regression, watchlist, pinned baseline, port inspector, profile safety, backup, restore, envelope, CSV, snapshot, theme, accessibility, onboarding, empty-state, signal-health, duplicate-review, manual-merge, About-build and QA-edge checks.")
+    // Dialogs must be styled and explicitly centered before show so the first frame does not jump.
+    val mainSourceFile = listOf(
+        java.io.File("app/src/main/java/be/lanblik/app/MainActivity.kt"),
+        java.io.File("../app/src/main/java/be/lanblik/app/MainActivity.kt")
+    ).firstOrNull { it.isFile } ?: error("MainActivity.kt not found")
+    val styleDialogSource = mainSourceFile.readText()
+        .substringAfter("private fun styleDialog(dialog: AlertDialog) {")
+        .substringBefore("\n    }\n")
+    val gravityIndex = styleDialogSource.indexOf("window.setGravity(Gravity.CENTER)")
+    val layoutIndex = styleDialogSource.indexOf("window.setLayout(")
+    val showIndex = styleDialogSource.indexOf("dialog.show()")
+    check("setOnShowListener" !in styleDialogSource)
+    check(gravityIndex >= 0 && layoutIndex >= 0 && showIndex >= 0)
+    check(gravityIndex < showIndex && layoutIndex < showIndex)
+
+    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence, filter, enrichment, UPnP policy, MAC, Wake-on-LAN, timeline, regression, watchlist, pinned baseline, port inspector, profile safety, backup, restore, envelope, CSV, snapshot, theme, accessibility, onboarding, empty-state, signal-health, duplicate-review, manual-merge, About-build, dialog-layout and QA-edge checks.")
 }
 
 private fun BackupParse.errorOrNull(): BackupError? = (this as? BackupParse.Failure)?.error
