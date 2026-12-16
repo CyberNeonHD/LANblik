@@ -162,10 +162,9 @@ android {
 
 kotlin { jvmToolchain(17) }
 
-tasks.register('verifyRelease') {
+tasks.register('preflightRelease') {
     group = 'release'
-    description = 'Local-only release build verification and provenance recording. Never pushes, tags, merges or publishes.'
-    dependsOn 'assembleRelease', 'bundleRelease'
+    description = 'Fail-fast validation of the release version bump and signing configuration before any build task runs.'
     doLast {
         if (releaseVersionCode <= baselineVersionCode) {
             throw new GradleException("versionCode ${releaseVersionCode} was not bumped past baseline ${baselineVersionCode}")
@@ -204,7 +203,21 @@ tasks.register('verifyRelease') {
         if (actualFingerprint != normalizeFingerprint(expectedSigning)) {
             throw new GradleException("signing certificate SHA-256 ${actualFingerprint} does not match the expected fingerprint")
         }
+        println "preflightRelease: version ${releaseVersionName} (${releaseVersionCode}) is strictly newer than baseline"
+        println 'preflightRelease: signing configuration and certificate fingerprint verified'
+    }
+}
 
+tasks.matching { it.name in ['assembleRelease', 'bundleRelease'] }.configureEach {
+    mustRunAfter 'preflightRelease'
+}
+
+tasks.register('verifyRelease') {
+    group = 'release'
+    description = 'Local-only release build verification and provenance recording. Never pushes, tags, merges or publishes.'
+    dependsOn 'preflightRelease', 'assembleRelease'
+    mustRunAfter 'bundleRelease'
+    doLast {
         def apksignerPath = findSdkTool('apksigner')
         if (!apksignerPath) {
             throw new GradleException('apksigner not found; set ANDROID_HOME to an SDK with build-tools')
