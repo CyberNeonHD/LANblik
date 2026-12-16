@@ -25,12 +25,12 @@ import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
@@ -72,6 +72,21 @@ class MainActivity : Activity() {
     private var scanSession = ""
     private var visible = false
     private var radio = Radio()
+
+    private var scanToken = 0
+    private var liveProbes: Map<String, LiveProbe> = emptyMap()
+    private var sweepProgress: Pair<Int, Int>? = null
+    private var lastAnnounceAt = 0L
+    private val probeRowViews = mutableMapOf<String, ProbeRowViews>()
+    private var sweepCounterView: TextView? = null
+
+    private data class LiveProbe(val phase: String, val count: Int = 0, val reason: String = "")
+
+    private data class ProbeRowViews(
+        val row: LinearLayout,
+        val glyph: TextView,
+        val state: TextView
+    )
 
     private val tabs = listOf("Overview", "Devices", "History", "Wi-Fi")
     private val tabGlyphs = listOf("▦", "▤", "◷", "⌁")
@@ -130,7 +145,7 @@ class MainActivity : Activity() {
             if (latest != radio) {
                 if (latest.session != radio.session) {
                     confirmedSession = ""
-                    scan?.cancel()
+                    scan?.cancelForWifiChange()
                 }
                 radio = latest
                 if (tab == 0 || tab == 3) render()
@@ -151,6 +166,7 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         visible = true
+        render()
         refresh.run()
     }
 
@@ -274,6 +290,8 @@ class MainActivity : Activity() {
     private fun render() {
         content.removeAllViews()
         nav.removeAllViews()
+        probeRowViews.clear()
+        sweepCounterView = null
 
         label(content, "LANblik", 26, green, bold = true)
         button(content, profile?.optString("name") ?: "Network profiles") { profilesMenu() }
@@ -307,11 +325,13 @@ class MainActivity : Activity() {
         label(content, "Last scan", 20, ink, bold = true)
         label(content, stamp(latest.getLong("at")))
         stats(Inventory.compare(current, 0, 1))
+        val deviceCount = latest.getJSONArray("rows").length()
+        diagnosticsCard(latest, deviceCount)
 
-        if (latest.getJSONArray("rows").length() == 0) {
+        if (deviceCount == 0) {
             label(
                 content,
-                "No devices were found in this scan. Guest Wi-Fi or client isolation can block device-to-device traffic.",
+                "No devices were found in this scan. Guest Wi-Fi or client isolation can block device-to-device traffic. See Scan diagnostics in History for what each probe reported.",
                 13,
                 warning
             )
@@ -352,11 +372,197 @@ class MainActivity : Activity() {
     }
 
     private fun scanProgress() {
-        content.addView(
-            ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { isIndeterminate = true },
-            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
-        )
+        val card = column().apply {
+            background = panel(Color.WHITE, 16)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        card.addView(header)
+        val title = TextView(this).apply {
+            text = "Checking this Wi-Fi…"
+            textSize = 15f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+        }
+        header.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+        val counter = TextView(this).apply {
+            text = sweepCounterText()
+            textSize = 13f
+            setTextColor(muted)
+            gravity = Gravity.END
+        }
+        header.addView(counter, LinearLayout.LayoutParams(-2, -2))
+        sweepCounterView = counter
+
+        for (id in Probe.ALL) probeRow(card, id)
         label(content, "Listening for services and probing addresses for about 10 seconds.")
+    }
+
+    private fun probeRow(parent: LinearLayout, id: String) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        val glyph = TextView(this).apply {
+            textSize = 18f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        row.addView(glyph, LinearLayout.LayoutParams(dp(32), dp(32)))
+
+        val texts = column().apply { setPadding(dp(10), 0, 0, 0) }
+        texts.addView(TextView(this).apply {
+            text = Probe.title(id)
+            textSize = 15f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+        })
+        val state = TextView(this).apply {
+            textSize = 13f
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        texts.addView(state)
+        row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+        parent.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
+
+        probeRowViews[id] = ProbeRowViews(row, glyph, state)
+        applyProbeState(id, glyph, state, row)
+    }
+
+    private fun liveProbe(id: String): LiveProbe =
+        liveProbes[id] ?: LiveProbe(ProbePhase.PENDING)
+
+    private fun othersRunning(id: String): Boolean = Probe.ALL.any { other ->
+        if (other == id) return@any false
+        val phase = liveProbes[other]?.phase ?: ProbePhase.PENDING
+        phase == ProbePhase.PENDING || phase == ProbePhase.PROBING
+    }
+
+    private fun probeStateText(id: String, live: LiveProbe): String = when (live.phase) {
+        ProbePhase.PROBING -> when (id) {
+            Probe.SWEEP -> "Probing addresses…"
+            Probe.DNS -> "Asking router…"
+            else -> "Probing… listening for answers"
+        }
+        ProbePhase.DONE -> when {
+            id == Probe.SWEEP -> "Done · ${live.count} reachable"
+            live.count == 0 && othersRunning(id) -> "No answers — others still running"
+            else -> "Done · ${live.count} found"
+        }
+        ProbePhase.SKIPPED -> "Skipped — ${live.reason.ifEmpty { SkipReason.PROBE_ERROR }}"
+        else -> "Pending — waiting to start"
+    }
+
+    private fun applyProbeState(id: String, glyph: TextView, state: TextView, row: LinearLayout) {
+        val live = liveProbe(id)
+        val text = probeStateText(id, live)
+        state.text = text
+        when (live.phase) {
+            ProbePhase.PROBING -> {
+                glyph.text = "◌"
+                glyph.setTextColor(ink)
+                glyph.background = panel(lime, 10)
+            }
+            ProbePhase.DONE -> {
+                glyph.text = "●"
+                glyph.setTextColor(green)
+                glyph.background = null
+            }
+            ProbePhase.SKIPPED -> {
+                glyph.text = "▲"
+                glyph.setTextColor(warning)
+                glyph.background = null
+            }
+            else -> {
+                glyph.text = "○"
+                glyph.setTextColor(muted)
+                glyph.background = null
+            }
+        }
+        state.setTextColor(
+            when (live.phase) {
+                ProbePhase.SKIPPED -> warning
+                ProbePhase.PENDING -> muted
+                else -> ink
+            }
+        )
+        row.contentDescription = "${Probe.title(id)}, $text"
+    }
+
+    private fun refreshProbeRows() {
+        probeRowViews.forEach { (id, views) ->
+            applyProbeState(id, views.glyph, views.state, views.row)
+        }
+        sweepCounterView?.text = sweepCounterText()
+    }
+
+    private fun sweepCounterText(): String {
+        val progress = sweepProgress ?: return ""
+        val sweep = liveProbe(Probe.SWEEP)
+        return if (sweep.phase == ProbePhase.PROBING) {
+            "Probing ${progress.first}/${progress.second}"
+        } else {
+            ""
+        }
+    }
+
+    private fun updateProbe(id: String, live: LiveProbe) {
+        val previous = liveProbe(id)
+        liveProbes = liveProbes + (id to live)
+        if (id == Probe.SWEEP && live.phase != ProbePhase.PROBING) sweepProgress = null
+        val changed = previous.phase != live.phase || previous.reason != live.reason
+        refreshProbeRows()
+        if (changed) announceProbeState(id)
+    }
+
+    private fun announceProbeState(id: String) {
+        if (!visible) return
+        val now = System.currentTimeMillis()
+        if (now - lastAnnounceAt < ANNOUNCE_INTERVAL_MS) return
+        lastAnnounceAt = now
+        val live = liveProbe(id)
+        content.announceForAccessibility("${Probe.title(id)}, ${probeStateText(id, live)}")
+    }
+
+    private fun diagnosticsCard(scan: JSONObject, deviceCount: Int) {
+        val card = column().apply {
+            background = panel(Color.WHITE, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val heading = label(card, "Scan diagnostics", 15, ink, bold = true)
+        heading.isAccessibilityHeading = true
+        val diagnostics = ScanDiagnostics.fromScan(scan)
+        if (diagnostics == null) {
+            label(card, "Diagnostics not recorded (saved by an older version).", 13, muted)
+            return
+        }
+        val warnings = ScanDiagnostics.scanWarnings(scan)
+        if (warnings.isNotEmpty()) {
+            val warningView = label(card, warnings.first(), 13, warning)
+            warningView.setLineSpacing(dp(2).toFloat(), 1f)
+            label(card, "Details in History.", 13, muted)
+        } else {
+            val probesDone = diagnostics.probes.count { it.state == ProbePhase.DONE }
+            val seconds = (diagnostics.durationMs + 500L) / 1000L
+            val deviceWord = if (deviceCount == 1) "device" else "devices"
+            val summaryView = label(
+                card,
+                "All $probesDone probes answered · $deviceCount $deviceWord · ${seconds}s. Details in History.",
+                13,
+                ink
+            )
+            summaryView.setLineSpacing(dp(2).toFloat(), 1f)
+        }
     }
 
     /** Four clickable cards: visible, new, returned and no longer seen. */
@@ -516,26 +722,67 @@ class MainActivity : Activity() {
     private fun startScan(current: Radio, target: JSONObject) {
         val network = current.network ?: return
         scanSession = current.session
+        scanToken++
+        val token = scanToken
+        liveProbes = Probe.ALL.associateWith { LiveProbe(ProbePhase.PENDING) }
+        sweepProgress = null
+        lastAnnounceAt = 0L
 
-        val discovery = Discovery(this, network, handler) { items, error ->
-            scan = null
-            val sameNetwork = visible && readRadio().session == scanSession
-            if (items != null && sameNetwork && profile === target) {
-                val saved = Inventory.append(
-                    target,
-                    items,
-                    System.currentTimeMillis(),
-                    current.signal,
-                    current.frequency
-                )
-                if (persist(saved)) {
-                    notice(scanSummary(saved))
-                    go(0)
+        val listener = object : ScanListener {
+            override fun onProbeStarted(id: String) {
+                handler.post {
+                    if (scan == null || token != scanToken) return@post
+                    updateProbe(id, LiveProbe(ProbePhase.PROBING))
                 }
-            } else if (visible) {
-                notice(error ?: "Wi-Fi changed. No scan saved.")
             }
-            if (visible) render()
+
+            override fun onProbeFinished(result: ProbeResult) {
+                handler.post {
+                    if (scan == null || token != scanToken) return@post
+                    val live = if (result.state == ProbePhase.DONE) {
+                        LiveProbe(ProbePhase.DONE, result.count)
+                    } else {
+                        LiveProbe(ProbePhase.SKIPPED, reason = result.reason)
+                    }
+                    updateProbe(result.id, live)
+                }
+            }
+
+            override fun onSweepProgress(completed: Int, total: Int) {
+                handler.post {
+                    if (scan == null || token != scanToken) return@post
+                    sweepProgress = completed to total
+                    sweepCounterView?.text = sweepCounterText()
+                }
+            }
+        }
+        val conditions = ScanConditions(
+            hasIpv4 = current.ip.contains('.'),
+            captivePortal = current.status == "Sign-in required"
+        )
+        val discovery = Discovery(this, network, handler, listener, conditions) { items, error, diagnostics ->
+            if (token == scanToken) {
+                scan = null
+                scanToken++
+                val sameNetwork = visible && readRadio().session == scanSession
+                if (items != null && sameNetwork && profile === target) {
+                    val saved = Inventory.append(
+                        target,
+                        items,
+                        System.currentTimeMillis(),
+                        current.signal,
+                        current.frequency,
+                        diagnostics
+                    )
+                    if (persist(saved)) {
+                        notice(scanSummary(saved))
+                        go(0)
+                    }
+                } else if (visible) {
+                    notice(error ?: "Wi-Fi changed. No scan saved.")
+                }
+                if (visible) render()
+            }
         }
         scan = discovery
         render()
@@ -558,8 +805,10 @@ class MainActivity : Activity() {
             return
         }
         scans.forEachIndexed { position, scan ->
+            val warnings = ScanDiagnostics.scanWarnings(scan)
+            val suffix = if (warnings.isNotEmpty()) " · check" else ""
             val summary = stamp(scan.getLong("at")) + "   ·   " +
-                scan.getJSONArray("rows").length() + " visible"
+                scan.getJSONArray("rows").length() + " visible" + suffix
             button(content, summary) { chooseComparison(scans, position) }
         }
     }
@@ -576,7 +825,59 @@ class MainActivity : Activity() {
                 filter = "All"
                 render()
             }
+            .setNeutralButton("Diagnostics") { _, _ -> showScanDiagnostics(scans[selected]) }
+            .setNegativeButton("Close", null)
             .show()
+    }
+
+    private fun showScanDiagnostics(scan: JSONObject) {
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        val heading = TextView(this).apply {
+            text = "Scan diagnostics"
+            textSize = 22f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+        }
+        view.addView(heading)
+        view.addView(TextView(this).apply {
+            text = stamp(scan.getLong("at"))
+            textSize = 13f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        })
+
+        val diagnostics = ScanDiagnostics.fromScan(scan)
+        if (diagnostics == null) {
+            view.addView(TextView(this).apply {
+                text = "Diagnostics not recorded (saved by an older version)."
+                textSize = 13f
+                setTextColor(muted)
+                setPadding(0, dp(14), 0, dp(6))
+            })
+        } else {
+            val card = column().apply {
+                background = panel(cardTint, 16)
+                setPadding(dp(14), dp(7), dp(14), dp(7))
+            }
+            view.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+            for (id in Probe.ALL) {
+                val result = diagnostics.probe(id) ?: continue
+                detailRow(card, Probe.shortTitle(id), result.summary())
+            }
+            val rowCount = scan.optJSONArray("rows")?.length() ?: 0
+            val warnings = ScanDiagnostics.scanWarnings(scan).ifEmpty {
+                diagnostics.warnings(rowCount)
+            }
+            detailRow(card, "Warnings", warnings.joinToString("\n").ifEmpty { "None" })
+        }
+
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        dialogButton(actions, "Close", accent = true) { dialog.dismiss() }
+        dialog = AlertDialog.Builder(this).setView(view).create()
+        styleDialog(dialog)
     }
 
     // --------------------------------------------------------------- devices
@@ -606,7 +907,7 @@ class MainActivity : Activity() {
         }
         content.addView(search, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
 
-        val filters = listOf("All", "Visible", "New", "Returned", "Not seen")
+        val filters = listOf("All", "Visible", "New", "Returned", "Not seen", "Unconfirmed")
         button(content, "Filter · $filter", accent = filter != "All") {
             AlertDialog.Builder(this)
                 .setItems(filters.toTypedArray()) { _, choice ->
@@ -643,18 +944,15 @@ class MainActivity : Activity() {
             if (!matchesFilter(result) || !matchesQuery(name, row.getString("name"), ip)) continue
 
             val kind = device.optString("icon").ifEmpty { row.optString("kind") }
-            deviceRow(list, name, ip, icons[kind] ?: "◇", result.status) {
+            deviceRow(list, name, ip, icons[kind] ?: "◇", result.status, Evidence.ofRow(row)) {
                 detail(profileJson, result)
             }
         }
         if (list.childCount == 0) label(list, "No matching devices.")
     }
 
-    private fun matchesFilter(result: ResultRow): Boolean = when (filter) {
-        "All" -> true
-        "Visible" -> result.status != "Not seen"
-        else -> filter == result.status
-    }
+    private fun matchesFilter(result: ResultRow): Boolean =
+        Evidence.matchesFilter(result, filter)
 
     private fun matchesQuery(vararg values: String): Boolean =
         values.any { it.contains(query, ignoreCase = true) }
@@ -678,7 +976,6 @@ class MainActivity : Activity() {
             ?.let { array -> (0 until array.length()).map { array.optString(it) } }
             ?.filter { it.isNotEmpty() }
             .orEmpty()
-            .ifEmpty { listOf("mDNS") }
         val services = types.filterNot { it.startsWith("_host") || it.startsWith("_ssdp") }
 
         val card = column().apply {
@@ -691,7 +988,24 @@ class MainActivity : Activity() {
         if (kind.isNotEmpty()) detailRow(card, "Type", kind)
         val vendor = device.optString("vendor")
         if (vendor.isNotEmpty()) detailRow(card, "Vendor", vendor)
-        detailRow(card, "Source", sources.joinToString(", "))
+        detailRow(card, "Source", sources.joinToString(", ").ifEmpty { "Not recorded" })
+        val evidence = Evidence.ofRow(row)
+        detailRow(card, "Evidence", Evidence.description(evidence))
+        val lastConfirmed = device.optLong("lastConfirmedAt", 0L)
+        detailRow(
+            card,
+            "Last confirmed live",
+            if (lastConfirmed > 0L) stamp(lastConfirmed) else "Never directly confirmed"
+        )
+        if (evidence == Evidence.UNCONFIRMED) {
+            card.addView(TextView(this).apply {
+                text = "Listed from router records only. It may still be online behind a firewall."
+                textSize = 13f
+                setTextColor(muted)
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setPadding(0, 0, 0, dp(6))
+            })
+        }
         detailRow(card, "Services", services.joinToString(", ").replace("\"", "").ifEmpty { "—" })
         detailRow(card, "First seen", stamp(device.getLong("first")))
         detailRow(card, "Last seen", stamp(device.getLong("last")))
@@ -959,6 +1273,7 @@ class MainActivity : Activity() {
             setLineSpacing(dp(3).toFloat(), 1f)
             isClickable = true
             isFocusable = true
+            minimumHeight = dp(48)
             background = RippleDrawable(
                 ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
                 pill(if (accent) lime else Color.WHITE),
@@ -976,12 +1291,19 @@ class MainActivity : Activity() {
         else -> seenBadge to green
     }
 
+    private fun evidencePalette(evidence: String): Pair<Int, Int> = when (evidence) {
+        Evidence.CONFIRMED -> seenBadge to green
+        Evidence.UNCONFIRMED -> returnedBadge to returnedText
+        else -> absentBadge to absentText
+    }
+
     private fun deviceRow(
         parent: LinearLayout,
         name: String,
         ip: String,
         glyph: String,
         status: String,
+        evidence: String,
         action: () -> Unit
     ) {
         val (badgeColor, badgeText) = statusPalette(status)
@@ -1026,6 +1348,12 @@ class MainActivity : Activity() {
         })
         row.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
         row.addView(badge(status, badgeColor, badgeText))
+        val (evidenceColor, evidenceTextColor) = evidencePalette(evidence)
+        row.addView(
+            badge(evidence, evidenceColor, evidenceTextColor),
+            LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(4) }
+        )
+        row.contentDescription = "$name, ${ip.ifEmpty { "address unavailable" }}, $status, evidence $evidence"
 
         parent.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
     }
@@ -1054,6 +1382,7 @@ class MainActivity : Activity() {
             )
             isClickable = true
             isFocusable = true
+            minimumHeight = dp(48)
             setOnClickListener { action() }
         }
         parent.addView(view, LinearLayout.LayoutParams(0, -2, 1f).apply {
@@ -1119,5 +1448,8 @@ class MainActivity : Activity() {
     private companion object {
         /** How often the Wi-Fi card refreshes while the app is visible. */
         const val RADIO_REFRESH_MS = 2_000L
+
+        /** Minimum gap between TalkBack probe state announcements. */
+        const val ANNOUNCE_INTERVAL_MS = 1_000L
     }
 }
