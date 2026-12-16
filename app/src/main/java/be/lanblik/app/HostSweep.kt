@@ -95,6 +95,9 @@ internal class HostSweep(
             Thread.currentThread().interrupt()
         }
         if (closed.get()) return
+        if (dnsThread.isAlive) {
+            emit { listener?.onDnsFinished(routerNames.size) }
+        }
 
         deliver(done, buildAnnouncements(reachable, routerNames), null)
     }

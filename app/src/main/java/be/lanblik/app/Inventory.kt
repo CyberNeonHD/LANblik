@@ -163,7 +163,7 @@ object Inventory {
             .put("note", "")
         val previousKeys = device.optJSONArray("keys") ?: JSONArray()
         val allKeys = keys + (0 until previousKeys.length()).map(previousKeys::getString)
-        val sources = group.map { it.source.ifEmpty { "mDNS" } }.distinct()
+        val sources = group.map { it.source }.filter { it.isNotEmpty() }.distinct()
         device
             .put("keys", JSONArray(allKeys.distinct().take(MAX_KEYS_PER_DEVICE)))
             .put("last", time)

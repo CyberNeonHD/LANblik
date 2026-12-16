@@ -73,7 +73,7 @@ data class ProbeResult(
             reason != SkipReason.CANCELLED &&
             reason != SkipReason.WIFI_CHANGED
         val detail = if (showError) " · " + error.take(80) else ""
-        return "Skipped — $reason$detail"
+        return if (reason.isEmpty()) "Skipped" else "Skipped — $reason$detail"
     }
 
     companion object {

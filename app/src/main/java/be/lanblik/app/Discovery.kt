@@ -135,6 +135,7 @@ class Discovery(
             ProbeResult(
                 id,
                 ProbePhase.SKIPPED,
+                count = validItems.size,
                 error = error,
                 reason = skipReason(id, error)
             )
