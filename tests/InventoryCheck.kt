@@ -1902,6 +1902,17 @@ fun main() {
     val overPinnedKept = overPinnedNormalized.profile!!.getJSONArray("scans")
     check(overPinnedKept.length() <= Inventory.MAX_SCANS)
     check(Baseline.pinnedCount(overPinnedNormalized.profile!!) <= Baseline.MAX_PINNED)
+    check(overPinnedKept.length() == Inventory.MAX_SCANS)
+    val overPinnedTimes = (0 until overPinnedKept.length()).map { overPinnedKept.getJSONObject(it).optLong("at") }
+    check(overPinnedTimes == (55L downTo 6L).toList())
+    val overPinnedPinnedTimes = (0 until overPinnedKept.length())
+        .map { overPinnedKept.getJSONObject(it) }
+        .filter { Baseline.isPinned(it) }
+        .map { it.optLong("at") }
+        .toSet()
+    check(overPinnedPinnedTimes == setOf(51L, 52L, 53L, 54L, 55L))
+    check((0 until overPinnedKept.length()).none { overPinnedKept.getJSONObject(it).has("pinned") && !Baseline.isPinned(overPinnedKept.getJSONObject(it)) })
+    check(overPinnedScans.length() == 55 && overPinnedScans.getJSONObject(0).optBoolean("pinned"))
 
     // Port inspection merge keeps unrelated device fields and leaves the input profile untouched.
     val fieldDevice = testDevice("d1", 1, 1, label = "NAS", note = "Keep me", icon = "Storage")

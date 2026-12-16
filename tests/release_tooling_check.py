@@ -212,6 +212,41 @@ for placeholder in PLACEHOLDERS:
         all(placeholder in text for text in tool_text.values()),
     )
 
+gradle_text = source_text[ROOT / "app" / "build.gradle"]
+preflight_at = gradle_text.find("tasks.register('preflightRelease')")
+verify_at = gradle_text.find("tasks.register('verifyRelease')")
+check(
+    "Gradle preflight task is registered before verifyRelease",
+    preflight_at != -1 and verify_at > preflight_at,
+)
+preflight_block = gradle_text[preflight_at:verify_at] if preflight_at != -1 and verify_at > preflight_at else ""
+check(
+    "Gradle preflight validates version bump before build",
+    "not bumped past baseline" in preflight_block and "not bumped past baseline" not in gradle_text[verify_at:],
+)
+check(
+    "Gradle preflight validates signing configuration before build",
+    "No release signing configuration" in preflight_block
+    and "No release signing configuration" not in gradle_text[verify_at:],
+)
+check(
+    "Gradle verifyRelease depends on the preflight gate",
+    re.search(r"dependsOn\s+'preflightRelease'", gradle_text) is not None,
+)
+check(
+    "Gradle release build tasks wait for preflight",
+    re.search(r"assembleRelease.*bundleRelease", gradle_text) is not None
+    and "mustRunAfter 'preflightRelease'" in gradle_text,
+)
+check(
+    "Gradle verifyRelease does not hard-depend on bundleRelease",
+    re.search(r"dependsOn[^\n]*bundleRelease", gradle_text) is None,
+)
+check(
+    "Gradle verifyRelease records missing AAB as skipped",
+    "skipped_no_aab_output" in gradle_text,
+)
+
 first = json.dumps(manifest_contract(config, "abc123", "2026-01-01T00:00:00Z", "a" * 64, "built"), sort_keys=False)
 second = json.dumps(manifest_contract(config, "abc123", "2026-01-01T00:00:00Z", "a" * 64, "built"), sort_keys=False)
 check("manifest generation is deterministic across runs", first == second)
