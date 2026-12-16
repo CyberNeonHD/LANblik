@@ -137,18 +137,28 @@ check(
     == "056F3A4F73AD67ECC5A928B9C229AAB03DECEB2B9EDE900630D773D9D259CF75",
 )
 
-ok, reason = version_bump_ok(config)
-check("unbumped version is rejected", not ok, reason)
+# These checks must not depend on whether the live config has already been bumped
+# for the release build gate; derive unbumped fixtures from its current values.
+unbumped = dict(config, baselineVersionCode=config["versionCode"], baselineVersionName=config["versionName"])
+ok_unbumped, reason_unbumped = version_bump_ok(unbumped)
+check("unbumped version is rejected", not ok_unbumped, reason_unbumped)
 
-bumped = dict(config, versionCode=str(int(config["versionCode"]) + 1), versionName="0.2.0")
+bumped = dict(
+    unbumped,
+    versionCode=str(int(unbumped["baselineVersionCode"]) + 1),
+    versionName=unbumped["baselineVersionName"] + "-next",
+)
 ok_bumped, reason_bumped = version_bump_ok(bumped)
 check("bumped version is accepted", ok_bumped, reason_bumped)
 
 lower = dict(config, versionCode=str(int(config["baselineVersionCode"]) - 1))
 check("lower version code is rejected", not version_bump_ok(lower)[0])
 
-same_code = dict(config, versionName="renamed-only")
+same_code = dict(bumped, versionName=bumped["baselineVersionName"])
 check("same version code is rejected even if name changed", not version_bump_ok(same_code)[0])
+
+missing_version = {key: value for key, value in bumped.items() if key != "versionCode"}
+check("missing version code is rejected", not version_bump_ok(missing_version)[0])
 
 source_text = {path: path.read_text(encoding="utf-8") for path in SOURCES}
 for pattern in FORBIDDEN_COMMANDS:
@@ -172,6 +182,21 @@ check(
     "both tools check the signing certificate",
     all("SHA256" in text and "keytool" in text for text in tool_text.values()),
 )
+check(
+    "both tools reject an unbumped version",
+    all("not bumped past baseline" in text for text in tool_text.values()),
+)
+check(
+    "both tools reject a missing signing configuration",
+    all("No release signing configuration" in text for text in tool_text.values()),
+)
+gitignore = ROOT / ".gitignore"
+if gitignore.is_file():
+    ignore_text = gitignore.read_text(encoding="utf-8")
+    check(
+        "keystore and apk files are ignored",
+        all(pattern in ignore_text for pattern in ("*.jks", "*.keystore", "*.apk")),
+    )
 
 template = TEMPLATE.read_text(encoding="utf-8")
 template_placeholders = set(re.findall(r"\{\{([A-Z0-9_]+)\}\}", template))

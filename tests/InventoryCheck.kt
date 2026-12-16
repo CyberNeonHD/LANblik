@@ -1828,7 +1828,146 @@ fun main() {
     check(BuildInfo.UPDATE_IDENTITY_EXPLANATION.contains("no network or auto-update calls"))
     check(BuildInfo.SIGNING_CAVEAT.contains("does not prove authenticity"))
 
-    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence, filter, enrichment, UPnP policy, MAC, Wake-on-LAN, timeline, regression, watchlist, pinned baseline, port inspector, profile safety, backup, restore, envelope, CSV, snapshot, theme, accessibility, onboarding, empty-state, signal-health, duplicate-review, manual-merge and About-build checks.")
+    // --- v0.2.0 QA edge and regression coverage ---
+    // Design dark palette tokens and contrast on nested cards and status badges.
+    check(ThemePalette.DARK.background == 0xFF0E1B21.toInt())
+    check(ThemePalette.DARK.surface == 0xFF16282F.toInt())
+    check(ThemePalette.DARK.text == 0xFFEDF4F0.toInt())
+    check(ThemePalette.DARK.muted == 0xFFB9CFC6.toInt())
+    check(ThemePalette.DARK.outline == 0xFF2A4048.toInt())
+    check(ThemePalette.DARK.green == 0xFF7FD7C4.toInt())
+    check(ThemePalette.DARK.lime == 0xFFACF583.toInt())
+    check(ThemePalette.DARK.seenBadge == 0xFF0E3A32.toInt() && ThemePalette.DARK.seenText == 0xFF8FE3CF.toInt())
+    check(ThemePalette.DARK.returnedBadge == 0xFF4A3600.toInt() && ThemePalette.DARK.returnedText == 0xFFFFD97A.toInt())
+    check(ThemePalette.DARK.absentBadge == 0xFF24373D.toInt() && ThemePalette.DARK.absentText == 0xFFC4D4CC.toInt())
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.muted, ThemePalette.DARK.cardTint))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.green, ThemePalette.DARK.cardTint))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.lime, ThemePalette.DARK.chrome))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.onChrome, ThemePalette.DARK.chrome))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.warning, ThemePalette.DARK.surface))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.text, ThemePalette.DARK.returnedBadge))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.muted, ThemePalette.DARK.returnedBadge))
+
+    // Stable watched device with an IP change is present in both scans: no alert.
+    val stableWatchProfile = testProfile(
+        "stable-watch",
+        JSONObject().put("d1", testDevice("d1", 1, 200, label = "NAS", icon = "Storage", watch = true)),
+        testScan(200, testRow("d1", "NAS", "192.0.2.22", "Storage")),
+        testScan(100, testRow("d1", "NAS", "192.0.2.21", "Storage"))
+    )
+    val stableWatchChanges = Watchlist.changes(stableWatchProfile, 0, 1)
+    check(!stableWatchChanges.hasChanges && !stableWatchChanges.baseline)
+    check(Watchlist.entries(stableWatchProfile, 0, 1).single().ip == "192.0.2.22")
+
+    // Multiple pinned baselines: the newest pinned scan anchors unexpected devices.
+    val multiPinScans = listOf(
+        testScan(40,
+            testRow("d1", "Router", "192.0.2.1", "Router"),
+            testRow("d2", "Mystery", "192.0.2.2", "Device")
+        ),
+        testScan(30, testRow("d1", "Router", "192.0.2.1", "Router")).put("pinned", true),
+        testScan(20, testRow("d1", "Router", "192.0.2.1", "Router")).put("pinned", true),
+        testScan(10, testRow("d1", "Router", "192.0.2.1", "Router"))
+    )
+    val multiPinDevices = JSONObject()
+        .put("d1", testDevice("d1", 10, 40, label = "Router", icon = "Router"))
+        .put("d2", testDevice("d2", 40, 40, label = "Mystery"))
+    val multiPinProfile = testProfile("multipin", multiPinDevices, *multiPinScans.toTypedArray())
+    val multiPinUnexpected = Baseline.unexpectedDevices(multiPinProfile, 0)
+    check(multiPinUnexpected.hasBaseline && multiPinUnexpected.baselineIndex == 1)
+    check(multiPinUnexpected.devices.map { it.id } == listOf("d2"))
+    check(Baseline.defaultBaselineIndex(multiPinScans, 0) == 1)
+    check(Baseline.defaultBaselineIndex(multiPinScans, 2) == 1)
+    check(Baseline.defaultBaselineIndex(multiPinScans, 1) == 2)
+
+    // Retain helper must not mutate its input list or scan objects.
+    val retainInput = (1..6).map { testScan(it.toLong()).put("pinned", it == 1) }.toMutableList()
+    val retainBefore = retainInput.joinToString { it.toString() }
+    val retainSelected = Baseline.retainScans(retainInput, 3)
+    check(retainInput.size == 6)
+    check(retainInput.joinToString { it.toString() } == retainBefore)
+    check(retainSelected.size == 3 && retainSelected.any { it.optLong("at") == 1L })
+
+    // Profile normalization must still enforce the 50-scan and pinned soft caps.
+    val overPinnedScans = JSONArray()
+    for (time in 1..55) overPinnedScans.put(testScan(time.toLong()).put("pinned", true))
+    val overPinnedProfile = JSONObject()
+        .put("id", "overpin")
+        .put("name", "Overpin")
+        .put("sequence", 0)
+        .put("devices", JSONObject())
+        .put("scans", overPinnedScans)
+    val overPinnedNormalized = ProfileSafety.normalize(overPinnedProfile)
+    check(overPinnedNormalized.issues.contains("too_many_scans"))
+    val overPinnedKept = overPinnedNormalized.profile!!.getJSONArray("scans")
+    check(overPinnedKept.length() <= Inventory.MAX_SCANS)
+    check(Baseline.pinnedCount(overPinnedNormalized.profile!!) <= Baseline.MAX_PINNED)
+
+    // Port inspection merge keeps unrelated device fields and leaves the input profile untouched.
+    val fieldDevice = testDevice("d1", 1, 1, label = "NAS", note = "Keep me", icon = "Storage")
+    val fieldProfile = testProfile(
+        "fields",
+        JSONObject().put("d1", fieldDevice),
+        testScan(10, testRow("d1", "NAS", "192.0.2.10"))
+    )
+    val fieldMerged = PortInspector.merge(fieldProfile, "d1", 1234L, portResults)!!
+    val fieldMergedDevice = fieldMerged.getJSONObject("devices").getJSONObject("d1")
+    check(fieldMergedDevice.getString("label") == "NAS")
+    check(fieldMergedDevice.getString("note") == "Keep me")
+    check(fieldMergedDevice.getString("icon") == "Storage")
+    check(fieldMergedDevice.getLong("first") == 1L && fieldMergedDevice.getLong("last") == 1L)
+    check(!fieldProfile.getJSONObject("devices").getJSONObject("d1").has(PortInspector.DEVICE_KEY))
+
+    // Manual merge preserves inspection and confirmation metadata and clears absorbed hints in every scan.
+    val mergeExtrasSource = JSONObject(dupSplit.toString())
+    mergeExtrasSource.getJSONObject("devices").getJSONObject("d1").put("lastConfirmedAt", 150L)
+    val mergeExtrasD2 = mergeExtrasSource.getJSONObject("devices").getJSONObject("d2")
+    mergeExtrasD2.put("lastConfirmedAt", 250L)
+    mergeExtrasD2.put(PortInspector.DEVICE_KEY, JSONObject().put("at", 333L).put("open", JSONArray().put(443)))
+    mergeExtrasSource.getJSONArray("scans").getJSONObject(1)
+        .put(Duplicates.SCAN_HINTS, JSONArray().put(JSONObject().put("newId", "d2").put("existingId", "d1").put("reason", "shared-ip-mac")))
+    val mergeExtras = Duplicates.merge(mergeExtrasSource, "d1", "d2")
+    check(mergeExtras.changed && mergeExtras.survivorId == "d1")
+    val mergeExtrasSurvivor = mergeExtras.profile.getJSONObject("devices").getJSONObject("d1")
+    check(mergeExtrasSurvivor.getLong("lastConfirmedAt") == 250L)
+    check(PortInspector.parse(mergeExtrasSurvivor) == PortInspection(333L, listOf(443)))
+    check(PortInspector.parse(mergeExtrasSource.getJSONObject("devices").getJSONObject("d2")) ==
+        PortInspection(333L, listOf(443)))
+    for (scanIndex in 0 until mergeExtras.profile.getJSONArray("scans").length()) {
+        val scan = mergeExtras.profile.getJSONArray("scans").getJSONObject(scanIndex)
+        val hints = scan.optJSONArray(Duplicates.SCAN_HINTS)
+        if (hints != null) {
+            for (hintIndex in 0 until hints.length()) {
+                val hint = hints.getJSONObject(hintIndex)
+                check(hint.optString("newId") != "d2" && hint.optString("existingId") != "d2")
+            }
+        }
+    }
+
+    // New duplicate/dismissal metadata survives profile normalization and backup round-trips.
+    val dupNormalized = ProfileSafety.normalize(dupSplit).profile!!
+    check(Duplicates.hints(dupNormalized, 0).size == 1)
+    val dismissalNormalized = ProfileSafety.normalize(dismissed).profile!!
+    check(Duplicates.isDismissed(dismissalNormalized, "d1", "d2"))
+    check(Duplicates.hints(dismissalNormalized, 0).isEmpty())
+    val backupRoundTrip = BackupFormat.parse(BackupFormat.serialize(listOf(dupSplit), 1L, "test")) as? BackupParse.Success
+    check(backupRoundTrip != null)
+    check(backupRoundTrip?.let { Duplicates.hints(it.profiles.single(), 0).size } == 1)
+
+    // About falls back honestly when the compiled expected fingerprint is malformed.
+    val aboutMalformedExpected = BuildInfo.about(
+        "0.2.0",
+        9L,
+        "abc1234",
+        "2026-12-16T12:00:00Z",
+        expectedQa,
+        "not-a-fingerprint"
+    )
+    check(aboutMalformedExpected.status == SigningStatus.UNCONFIGURED)
+    check(aboutMalformedExpected.expectedSignature == BuildInfo.NOT_CONFIGURED)
+    check(aboutMalformedExpected.installedSignature == expectedQa)
+
+    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence, filter, enrichment, UPnP policy, MAC, Wake-on-LAN, timeline, regression, watchlist, pinned baseline, port inspector, profile safety, backup, restore, envelope, CSV, snapshot, theme, accessibility, onboarding, empty-state, signal-health, duplicate-review, manual-merge, About-build and QA-edge checks.")
 }
 
 private fun BackupParse.errorOrNull(): BackupError? = (this as? BackupParse.Failure)?.error
