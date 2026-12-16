@@ -2,6 +2,10 @@ package be.lanblik.app
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.PortUnreachableException
+import java.net.SocketTimeoutException
 
 fun main() {
     // Fixture in the exact profile format written by 0.1.0, including a DNS-SD key.
@@ -961,7 +965,1071 @@ fun main() {
     check(truncated.text.contains("snapshot shortened"))
     check(!redacted.text.contains("192.0.2.55") && !withBoth.text.contains("IP hidden"))
 
-    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence, filter, enrichment, UPnP policy, MAC, Wake-on-LAN, timeline, regression, profile safety, backup, restore, envelope, CSV and snapshot checks.")
+    // --- Watchlist state, compatibility and presence-change summary ---
+    check(!Watchlist.isWatched(null))
+    check(!Watchlist.isWatched(JSONObject()))
+    val legacyDevice = JSONObject("""{"id":"d1","first":1,"last":1,"keys":[],"label":"Old","icon":"","note":""}""")
+    check(!Watchlist.isWatched(legacyDevice))
+    check(PortInspector.parse(legacyDevice) == null)
+    val legacyProfile = testProfile(
+        "legacy",
+        JSONObject().put("d1", legacyDevice),
+        testScan(10, testRow("d1", "Old", "192.0.2.9"))
+    )
+    check(Watchlist.watchedCount(legacyProfile) == 0)
+    check(Watchlist.entries(legacyProfile, 0, 1).isEmpty())
+    check(Baseline.pinnedCount(legacyProfile) == 0)
+    val legacyScanList = legacyProfile.getJSONArray("scans").objects()
+    check(Baseline.defaultBaselineIndex(legacyScanList, 0) == Baseline.NO_BASELINE)
+    val legacyUnexpected = Baseline.unexpectedDevices(legacyProfile, 0)
+    check(!legacyUnexpected.hasBaseline && legacyUnexpected.count == 0)
+    check(legacyUnexpected.baselineIndex == Baseline.NO_BASELINE)
+
+    val watchDevices = JSONObject()
+        .put("d1", testDevice("d1", 10, 20, label = "NAS", icon = "Storage", watch = true))
+        .put("d2", testDevice("d2", 10, 10, watch = true))
+    val watchProfile = testProfile(
+        "watch",
+        watchDevices,
+        testScan(20, testRow("d1", "NAS-renamed", "192.0.2.21", "Storage")),
+        testScan(
+            10,
+            testRow("d1", "NAS", "192.0.2.20", "Storage"),
+            testRow("d2", "Printer", "192.0.2.22", "Printer")
+        )
+    )
+    check(Watchlist.watchedCount(watchProfile) == 2)
+    val watchEntries = Watchlist.entries(watchProfile, 0, 1)
+    check(watchEntries.map { it.deviceId } == listOf("d1", "d2"))
+    val nasEntry = watchEntries[0]
+    check(nasEntry.name == "NAS" && nasEntry.ip == "192.0.2.21" && nasEntry.kind == "Storage")
+    check(nasEntry.present && nasEntry.status == "Seen" && nasEntry.lastSeenAt == 20L)
+    val printerEntry = watchEntries[1]
+    check(printerEntry.name == "Printer" && printerEntry.ip == "192.0.2.22" && printerEntry.kind == "Printer")
+    check(!printerEntry.present && printerEntry.status == "Not seen" && printerEntry.lastSeenAt == 10L)
+
+    val unwatchOne = Watchlist.setWatched(watchProfile, "d1", false)
+    check(Watchlist.isWatched(watchProfile.getJSONObject("devices").getJSONObject("d1")))
+    check(!Watchlist.isWatched(unwatchOne.getJSONObject("devices").getJSONObject("d1")))
+    check(Watchlist.watchedCount(unwatchOne) == 1)
+    check(Watchlist.setWatched(watchProfile, "missing", true).toString() == watchProfile.toString())
+    val unwatchBoth = Watchlist.setWatched(
+        Watchlist.setWatched(watchProfile, "d1", false),
+        "d2",
+        false
+    )
+    check(Watchlist.entries(unwatchBoth, 0, 1).isEmpty())
+
+    val normalizedWatch = ProfileSafety.normalize(watchProfile).profile!!
+    check(Watchlist.watchedCount(normalizedWatch) == 2)
+    check(Watchlist.isWatched(normalizedWatch.getJSONObject("devices").getJSONObject("d1")))
+    val normalizedLegacy = ProfileSafety.normalize(legacyProfile).profile!!
+    check(Watchlist.watchedCount(normalizedLegacy) == 0)
+    check(PortInspector.parse(normalizedLegacy.getJSONObject("devices").getJSONObject("d1")) == null)
+
+    var watchedHistory = Inventory.append(
+        Inventory.create("wr", "Watched retention"),
+        listOf(Announcement("NAS", "_http._tcp.", "192.0.2.30", source = "mDNS", identity = "nas")),
+        1, -50, 5180
+    )
+    val watchedId = watchedHistory.getJSONArray("scans").getJSONObject(0)
+        .getJSONArray("rows").getJSONObject(0).getString("id")
+    watchedHistory = Watchlist.setWatched(watchedHistory, watchedId, true)
+    var watchedTime = 2L
+    repeat(55) {
+        watchedHistory = Inventory.append(watchedHistory, emptyList(), watchedTime, null, null)
+        watchedTime++
+    }
+    check(watchedHistory.getJSONArray("scans").length() == 50)
+    check(watchedHistory.getJSONObject("devices").has(watchedId))
+    val staleEntries = Watchlist.entries(watchedHistory, 0, 1)
+    check(staleEntries.size == 1 && !staleEntries.single().present)
+    check(staleEntries.single().status == PresenceStatus.NOT_SEEN)
+    val unwatchedHistory = Watchlist.setWatched(watchedHistory, watchedId, false)
+    val prunedHistory = Inventory.append(unwatchedHistory, emptyList(), watchedTime, null, null)
+    check(!prunedHistory.getJSONObject("devices").has(watchedId))
+
+    val changesDevices = JSONObject()
+        .put("d1", testDevice("d1", 1, 100, label = "Missing", watch = true))
+        .put("d2", testDevice("d2", 1, 200, label = "Stable", watch = true))
+        .put("d3", testDevice("d3", 50, 200, label = "Returned", watch = true))
+        .put("d4", testDevice("d4", 200, 200, label = "New", watch = true))
+        .put("d5", testDevice("d5", 1, 50, label = "Offline", watch = true))
+        .put("d6", testDevice("d6", 200, 200, label = "Unwatched", watch = false))
+        .put("d7", testDevice("d7", 200, 200, watch = true))
+    val changesProfile = testProfile(
+        "changes",
+        changesDevices,
+        testScan(
+            200,
+            testRow("d2", "Stable", "192.0.2.2"),
+            testRow("d3", "Returned", "192.0.2.3"),
+            testRow("d4", "New", "192.0.2.4"),
+            testRow("d6", "Unwatched", "192.0.2.6"),
+            testRow("d7", "Cam-New", "192.0.2.7", "Media")
+        ),
+        testScan(
+            100,
+            testRow("d1", "Missing", "192.0.2.1"),
+            testRow("d2", "Stable", "192.0.2.2")
+        )
+    )
+    val changes = Watchlist.changes(changesProfile, 0, 1)
+    check(!changes.baseline && changes.hasChanges)
+    check(changes.changes.map { it.deviceId to it.kind } == listOf(
+        "d7" to WatchChangeKind.NEWLY_SEEN,
+        "d1" to WatchChangeKind.MISSING,
+        "d4" to WatchChangeKind.NEWLY_SEEN,
+        "d3" to WatchChangeKind.RETURNED
+    ))
+    check(changes.changes.first { it.deviceId == "d7" }.name == "Cam-New")
+    check(changes.summary() == "4 watched changes: Cam-New newly seen, Missing missing, New newly seen, Returned returned")
+
+    val singleChange = Watchlist.changes(
+        testProfile(
+            "one",
+            JSONObject().put("d1", testDevice("d1", 1, 100, label = "NAS", watch = true)),
+            testScan(200),
+            testScan(100, testRow("d1", "NAS"))
+        ),
+        0, 1
+    )
+    check(singleChange.summary() == "1 watched change: NAS missing")
+
+    val firstScanOnly = testProfile(
+        "first",
+        JSONObject().put("d1", testDevice("d1", 10, 10, label = "NAS", watch = true)),
+        testScan(10, testRow("d1", "NAS"))
+    )
+    val baselineChanges = Watchlist.changes(firstScanOnly, 0, 1)
+    check(baselineChanges.baseline && !baselineChanges.hasChanges && baselineChanges.summary().isEmpty())
+    val emptyChanges = Watchlist.changes(Inventory.create("empty", "Empty"), 0, 1)
+    check(!emptyChanges.baseline && !emptyChanges.hasChanges && emptyChanges.summary().isEmpty())
+
+    // --- Pinned baseline retention, comparison index and unexpected devices ---
+    val capScans = (0 until 6).map { offset -> testScan(60L - offset * 10) }
+    val capProfile = testProfile("cap", JSONObject(), *capScans.toTypedArray())
+    var pinnedProfile = capProfile
+    for (i in 0 until 5) {
+        val result = Baseline.setPinned(pinnedProfile, i, true)
+        check(result.ok && result.changed)
+        pinnedProfile = result.profile
+    }
+    check(Baseline.pinnedCount(pinnedProfile) == 5)
+    check(Baseline.pinnedCount(capProfile) == 0)
+    val sixthPin = Baseline.setPinned(pinnedProfile, 5, true)
+    check(!sixthPin.ok && !sixthPin.changed && sixthPin.error?.contains("max 5") == true)
+    check(sixthPin.profile.toString() == pinnedProfile.toString())
+    val unpinMiddle = Baseline.setPinned(pinnedProfile, 2, false)
+    check(unpinMiddle.ok && Baseline.pinnedCount(unpinMiddle.profile) == 4)
+    val sixthAfterUnpin = Baseline.setPinned(unpinMiddle.profile, 5, true)
+    check(sixthAfterUnpin.ok && Baseline.pinnedCount(sixthAfterUnpin.profile) == 5)
+    val missingPin = Baseline.setPinned(pinnedProfile, 99, true)
+    check(!missingPin.ok && missingPin.error == "Scan not found.")
+    val normalizedPins = ProfileSafety.normalize(pinnedProfile).profile!!
+    check(Baseline.pinnedCount(normalizedPins) == 5)
+
+    val sixtyScans = (1..60).map { time ->
+        testScan(time.toLong()).put("pinned", time == 1 || time == 30)
+    }
+    val retainedSixty = Baseline.retainScans(sixtyScans, 50)
+    check(retainedSixty.size == 50)
+    check(retainedSixty.count { Baseline.isPinned(it) } == 2)
+    check(retainedSixty.map { it.optLong("at") } == ((60 downTo 12).map { it.toLong() } + 1L))
+    check(retainedSixty.none { it.optLong("at") == 2L })
+    val retainedUnpinned = Baseline.retainScans((1..60).map { testScan(it.toLong()) }, 50)
+    check(retainedUnpinned.size == 50)
+    check(retainedUnpinned.map { it.optLong("at") } == (60 downTo 11).map { it.toLong() })
+
+    var pinnedHistory = Inventory.append(
+        Inventory.create("ph", "Pinned history"),
+        listOf(Announcement("PinnedOnly", "_http._tcp.", "192.0.2.50", source = "mDNS", identity = "pinned-only")),
+        1, -50, 5180
+    )
+    val pinnedOnlyId = pinnedHistory.getJSONArray("scans").getJSONObject(0)
+        .getJSONArray("rows").getJSONObject(0).getString("id")
+    val pinHistory = Baseline.setPinned(pinnedHistory, 0, true)
+    check(pinHistory.ok)
+    pinnedHistory = pinHistory.profile
+    var pinnedTime = 2L
+    repeat(55) {
+        pinnedHistory = Inventory.append(pinnedHistory, emptyList(), pinnedTime, null, null)
+        pinnedTime++
+    }
+    val keptPinnedScans = pinnedHistory.getJSONArray("scans")
+    check(keptPinnedScans.length() == 50)
+    check(Baseline.pinnedCount(pinnedHistory) == 1)
+    check(keptPinnedScans.getJSONObject(0).optLong("at") == 56L)
+    check(keptPinnedScans.getJSONObject(49).optLong("at") == 1L)
+    check(Baseline.isPinned(keptPinnedScans.getJSONObject(49)))
+    check(pinnedHistory.getJSONObject("devices").has(pinnedOnlyId))
+    val clearedPin = Baseline.setPinned(pinnedHistory, 49, false)
+    check(clearedPin.ok)
+    val afterEviction = Inventory.append(clearedPin.profile, emptyList(), 57, null, null)
+    val evictedScans = afterEviction.getJSONArray("scans")
+    check(evictedScans.length() == 50 && Baseline.pinnedCount(afterEviction) == 0)
+    check(evictedScans.getJSONObject(0).optLong("at") == 57L)
+    check(evictedScans.getJSONObject(49).optLong("at") == 8L)
+    check(!afterEviction.getJSONObject("devices").has(pinnedOnlyId))
+
+    var baselineProfile = Inventory.append(
+        Inventory.create("bp", "Baseline compare"),
+        listOf(Announcement("Guest", "_http._tcp.", "192.0.2.40", source = "mDNS", identity = "guest")),
+        5, -50, 5180
+    )
+    baselineProfile = Inventory.append(
+        baselineProfile,
+        listOf(Announcement("Router", "_ssdp._tcp.", "192.0.2.41", kind = "Router", source = "UPnP", identity = "router")),
+        10, -50, 5180
+    )
+    val pinRouter = Baseline.setPinned(baselineProfile, 0, true)
+    check(pinRouter.ok)
+    baselineProfile = pinRouter.profile
+    baselineProfile = Inventory.append(
+        baselineProfile,
+        listOf(
+            Announcement("Router", "_ssdp._tcp.", "192.0.2.41", kind = "Router", source = "UPnP", identity = "router"),
+            Announcement("Guest", "_http._tcp.", "192.0.2.40", source = "mDNS", identity = "guest"),
+            Announcement("Camera", "_rtsp._tcp.", "192.0.2.42", source = "mDNS", identity = "camera")
+        ),
+        15, -50, 5180
+    )
+    val baselineScanList = baselineProfile.getJSONArray("scans").objects()
+    check(baselineScanList.map { it.optLong("at") } == listOf(15L, 10L, 5L))
+    check(Baseline.isPinned(baselineScanList[1]))
+    check(Baseline.defaultBaselineIndex(baselineScanList, 0) == 1)
+    check(Baseline.defaultBaselineIsPinned(baselineScanList, 0))
+    check(Baseline.defaultBaselineIndex(baselineScanList, 1) == 2)
+    check(!Baseline.defaultBaselineIsPinned(baselineScanList, 1))
+    check(Baseline.defaultBaselineIndex(emptyList(), 0) == Baseline.NO_BASELINE)
+    check(Baseline.defaultBaselineIndex(baselineScanList, 7) == Baseline.NO_BASELINE)
+    val comparedPinned = Inventory.compare(baselineProfile, 0, 1)
+    check(comparedPinned.associate { it.data.optString("name") to it.status } ==
+        mapOf("Router" to "Seen", "Guest" to "Returned", "Camera" to "New"))
+    val normalizedBaseline = ProfileSafety.normalize(baselineProfile).profile!!
+    check(Baseline.pinnedCount(normalizedBaseline) == 1)
+    val baselineUnexpected = Baseline.unexpectedDevices(normalizedBaseline, 0)
+    check(baselineUnexpected.hasBaseline && baselineUnexpected.baselineIndex == 1)
+    check(baselineUnexpected.baselineAt == 10L)
+
+    val legacyTwo = Inventory.append(
+        Inventory.append(
+            Inventory.create("lu", "Legacy"),
+            listOf(Announcement("A", "_http._tcp.", "192.0.2.60", source = "mDNS", identity = "a")),
+            1, null, null
+        ),
+        listOf(Announcement("B", "_http._tcp.", "192.0.2.61", source = "mDNS", identity = "b")),
+        2, null, null
+    )
+    check(Baseline.pinnedCount(legacyTwo) == 0)
+    check(Baseline.defaultBaselineIndex(legacyTwo.getJSONArray("scans").objects(), 0) == 1)
+    val legacyTwoUnexpected = Baseline.unexpectedDevices(legacyTwo, 0)
+    check(!legacyTwoUnexpected.hasBaseline && legacyTwoUnexpected.devices.isEmpty())
+
+    val unexpectedDevicesMap = JSONObject()
+        .put("d1", testDevice("d1", 1, 20, label = "Known Router", icon = "Router"))
+        .put("d2", testDevice("d2", 20, 20, label = "Mystery Cam", icon = "Camera"))
+        .put("d3", testDevice("d3", 20, 20))
+    val pinnedAt10 = testScan(10, testRow("d1", "Router-row", "192.0.2.1", "Router")).put("pinned", true)
+    val latestAt20 = testScan(
+        20,
+        testRow("d1", "Router-row", "192.0.2.1", "Router"),
+        testRow("d2", "Cam-row", "192.0.2.2", "Media"),
+        testRow("d3", "Unknown-row", "192.0.2.3", "Device")
+    )
+    val unexpectedProfile = testProfile("unexpected", unexpectedDevicesMap, latestAt20, pinnedAt10)
+    val unexpected = Baseline.unexpectedDevices(unexpectedProfile, 0)
+    check(unexpected.hasBaseline && unexpected.baselineIndex == 1 && unexpected.baselineAt == 10L)
+    check(unexpected.count == 2 && unexpected.devices.map { it.id } == listOf("d2", "d3"))
+    val mystery = unexpected.devices[0]
+    check(mystery.name == "Mystery Cam" && mystery.ip == "192.0.2.2" && mystery.kind == "Camera")
+    val unknownUnexpected = unexpected.devices[1]
+    check(unknownUnexpected.name == "Unknown-row" && unknownUnexpected.ip == "192.0.2.3")
+    check(unknownUnexpected.kind == "Device")
+
+    val pinnedLatestProfile = testProfile(
+        "pinnedlatest",
+        JSONObject().put("d1", testDevice("d1", 10, 10, label = "Router", icon = "Router")),
+        testScan(10, testRow("d1", "Router", "192.0.2.1", "Router")).put("pinned", true)
+    )
+    val noUnexpected = Baseline.unexpectedDevices(pinnedLatestProfile, 0)
+    check(noUnexpected.hasBaseline && noUnexpected.count == 0 && noUnexpected.baselineIndex == 0)
+    val missingLatest = Baseline.unexpectedDevices(unexpectedProfile, 9)
+    check(!missingLatest.hasBaseline && missingLatest.devices.isEmpty())
+
+    val manyScans = JSONArray()
+    for (time in 1..55) {
+        manyScans.put(testScan(time.toLong()).put("pinned", time == 1))
+    }
+    val manyProfile = JSONObject().put("id", "many").put("name", "Many").put("sequence", 0)
+        .put("devices", JSONObject()).put("scans", manyScans)
+    val normalizedMany = ProfileSafety.normalize(manyProfile)
+    check(normalizedMany.issues.contains("too_many_scans"))
+    val keptMany = normalizedMany.profile!!.getJSONArray("scans")
+    check(keptMany.length() == 50)
+    check(keptMany.getJSONObject(0).optLong("at") == 55L)
+    check(keptMany.getJSONObject(49).optLong("at") == 1L)
+    check(Baseline.isPinned(keptMany.getJSONObject(49)))
+
+    // --- Port inspector classification, formatting and persistence ---
+    check(PortInspector.PORTS.size in 15..25)
+    check(PortInspector.PORTS.map { it.port }.distinct().size == PortInspector.PORTS.size)
+    check(PortInspector.label(80) == "HTTP web UI")
+    check(PortInspector.label(22) == "SSH")
+    check(PortInspector.label(8123) == "Home Assistant")
+    check(PortInspector.isKnown(443) && !PortInspector.isKnown(9999))
+    check(PortInspector.label(9999).isEmpty())
+    check(PortInspector.isValidIPv4("192.168.1.1"))
+    check(PortInspector.isValidIPv4("0.0.0.0") && PortInspector.isValidIPv4("255.255.255.255"))
+    check(!PortInspector.isValidIPv4("192.168.1"))
+    check(!PortInspector.isValidIPv4("192.168.1.256"))
+    check(!PortInspector.isValidIPv4("192.168.1.01"))
+    check(!PortInspector.isValidIPv4("192.168.1."))
+    check(!PortInspector.isValidIPv4("::1"))
+    check(!PortInspector.isValidIPv4("host"))
+    check(!PortInspector.isValidIPv4(""))
+    check(PortInspector.classify(null) == PortStatus.OPEN)
+    check(PortInspector.classify(ConnectException("Connection refused")) == PortStatus.CLOSED)
+    check(PortInspector.classify(ConnectException("ECONNREFUSED")) == PortStatus.CLOSED)
+    check(PortInspector.classify(ConnectException("failed to connect")) == PortStatus.FILTERED)
+    check(PortInspector.classify(SocketTimeoutException()) == PortStatus.FILTERED)
+    check(PortInspector.classify(NoRouteToHostException()) == PortStatus.FILTERED)
+    check(PortInspector.classify(PortUnreachableException()) == PortStatus.FILTERED)
+    check(PortInspector.classify(RuntimeException("boom")) == PortStatus.FILTERED)
+
+    check(PortInspector.rowTitle(22) == "22 · SSH")
+    check(PortInspector.rowTitle(9999) == "9999")
+    check(PortInspector.formatRow(80, PortStatus.OPEN) == "80 · HTTP web UI — Open")
+    check(PortInspector.formatRow(9999, PortStatus.CLOSED) == "9999 — Closed")
+    check(PortInspector.contentDescription(80, PortStatus.OPEN) == "Port 80 HTTP web UI, open")
+    check(PortInspector.contentDescription(9999, PortStatus.FILTERED) == "Port 9999, filtered")
+    val portResults = listOf(
+        PortResult(9999, PortStatus.FILTERED),
+        PortResult(443, PortStatus.CLOSED),
+        PortResult(80, PortStatus.OPEN),
+        PortResult(22, PortStatus.CLOSED),
+        PortResult(8123, PortStatus.OPEN)
+    )
+    check(PortInspector.summary(portResults) == "Inspection complete: 2 open, 2 closed, 1 filtered")
+    check(PortInspector.summary(listOf(PortResult(80, PortStatus.OPEN))) == "Inspection complete: 1 open, 0 closed")
+    check(PortInspector.summary(emptyList()) == "Inspection complete: 0 open, 0 closed")
+    val groupedPorts = PortInspector.grouped(portResults)
+    check(groupedPorts.map { it.first } == listOf(PortStatus.OPEN, PortStatus.CLOSED, PortStatus.FILTERED))
+    check(groupedPorts[0].second.map { it.port } == listOf(80, 8123))
+    check(groupedPorts[1].second.map { it.port } == listOf(22, 443))
+    check(groupedPorts[2].second.map { it.port } == listOf(9999))
+    check(PortInspector.grouped(listOf(PortResult(80, PortStatus.OPEN))).size == 1)
+    check(PortInspector.openSummary(emptyList()) == "No open ports found")
+    check(PortInspector.openSummary(listOf(443, 80, 80, 0, 70000)) == "80 · HTTP web UI, 443 · HTTPS web UI")
+    check(PortInspector.openSummary(listOf(9999)) == "9999")
+
+    val bareDevice = testDevice("d1", 1, 1, label = "NAS", icon = "Storage")
+    val savedDevice = PortInspector.save(bareDevice, 500L, listOf(443, 80, 80, 0, 9999))
+    check(!bareDevice.has(PortInspector.DEVICE_KEY))
+    check(savedDevice.getJSONObject(PortInspector.DEVICE_KEY).getJSONArray("open").length() == 3)
+    check(PortInspector.parse(savedDevice) == PortInspection(500L, listOf(80, 443, 9999)))
+    check(PortInspector.parse(bareDevice) == null)
+    check(PortInspector.parse(null) == null)
+    check(PortInspector.parse(JSONObject().put(PortInspector.DEVICE_KEY, JSONObject().put("at", 0L))) == null)
+    val malformedInspection = JSONObject().put(
+        PortInspector.DEVICE_KEY,
+        JSONObject().put("at", 600L).put("open", JSONArray().put(80).put(80).put(-1).put(70000))
+    )
+    check(PortInspector.parse(malformedInspection) == PortInspection(600L, listOf(80)))
+    val inspectionWithoutOpen = JSONObject().put(
+        PortInspector.DEVICE_KEY,
+        JSONObject().put("at", 700L)
+    )
+    check(PortInspector.parse(inspectionWithoutOpen) == PortInspection(700L, emptyList()))
+
+    val mergeProfile = testProfile(
+        "inspect",
+        JSONObject()
+            .put("d1", bareDevice)
+            .put("d2", testDevice("d2", 2, 2, label = "Router")),
+        testScan(
+            10,
+            testRow("d1", "NAS", "192.0.2.10"),
+            testRow("d2", "Router", "192.0.2.1")
+        )
+    )
+    val merged = PortInspector.merge(mergeProfile, "d1", 800L, portResults)!!
+    check(PortInspector.parse(mergeProfile.getJSONObject("devices").getJSONObject("d1")) == null)
+    check(PortInspector.parse(merged.getJSONObject("devices").getJSONObject("d1")) ==
+        PortInspection(800L, listOf(80, 8123)))
+    check(PortInspector.parse(merged.getJSONObject("devices").getJSONObject("d2")) == null)
+    check(PortInspector.merge(mergeProfile, "missing", 900L, portResults) == null)
+    val normalizedMerge = ProfileSafety.normalize(merged).profile!!
+    check(PortInspector.parse(normalizedMerge.getJSONObject("devices").getJSONObject("d1")) ==
+        PortInspection(800L, listOf(80, 8123)))
+    val normalizedLegacyMerge = ProfileSafety.normalize(mergeProfile).profile!!
+    check(PortInspector.parse(normalizedLegacyMerge.getJSONObject("devices").getJSONObject("d1")) == null)
+
+    // --- Theme palette, contrast math, onboarding, empty states and network health ---
+    check(ThemePalette.forNight(false) == ThemePalette.LIGHT)
+    check(ThemePalette.forNight(true) == ThemePalette.DARK)
+    check(ThemePalette.LIGHT.background == 0xFFF3F7F5.toInt())
+    check(ThemePalette.LIGHT.text == 0xFF10242E.toInt())
+    check(ThemePalette.LIGHT.green == 0xFF00695D.toInt())
+    check(ThemePalette.LIGHT.lime == 0xFFACF583.toInt())
+    check(ThemeContrast.isNightMode(0x20))
+    check(ThemeContrast.isNightMode(0x21))
+    check(!ThemeContrast.isNightMode(0x10))
+    check(!ThemeContrast.isNightMode(0))
+    check(ThemeContrast.contrastRatio(0xFFFFFFFF.toInt(), 0xFF000000.toInt()) > 20.0)
+    check(ThemeContrast.contrastRatio(0xFF10242E.toInt(), 0xFF10242E.toInt()) == 1.0)
+    for (theme in listOf(ThemePalette.LIGHT, ThemePalette.DARK)) {
+        check(ThemeContrast.meetsBodyText(theme.text, theme.background))
+        check(ThemeContrast.meetsBodyText(theme.text, theme.surface))
+        check(ThemeContrast.meetsBodyText(theme.text, theme.cardTint))
+        check(ThemeContrast.meetsBodyText(theme.onChrome, theme.chrome))
+        check(ThemeContrast.meetsBodyText(theme.green, theme.background))
+        check(ThemeContrast.meetsBodyText(theme.green, theme.surface))
+        check(ThemeContrast.meetsBodyText(theme.onAccent, theme.lime))
+        check(ThemeContrast.meetsBodyText(theme.limeSecondaryText, theme.lime))
+    }
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.muted, ThemePalette.DARK.background))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.muted, ThemePalette.DARK.surface))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.lime, ThemePalette.DARK.chrome))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.seenText, ThemePalette.DARK.seenBadge))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.returnedText, ThemePalette.DARK.returnedBadge))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.absentText, ThemePalette.DARK.absentBadge))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.warning, ThemePalette.DARK.surface))
+    check(ThemePalette.DARK.background != ThemePalette.LIGHT.background)
+    check(ThemePalette.DARK.surface != ThemePalette.DARK.background)
+
+    check(!Onboarding.shouldShow(true))
+    check(Onboarding.shouldShow(false))
+    check(Onboarding.steps.size == 3)
+    check(Onboarding.steps.map { it.number } == listOf(1, 2, 3))
+    check(Onboarding.steps.all { it.text.isNotBlank() })
+    check(Onboarding.contentDescription().startsWith("Getting started, 3 steps:"))
+    check(Onboarding.contentDescription().contains(Onboarding.steps.first().text))
+    check(Onboarding.steps.first().text.contains("this device"))
+
+    val noProfile = EmptyStates.noProfile()
+    val noScans = EmptyStates.noScans()
+    val disconnected = EmptyStates.wifiDisconnected()
+    val zero = EmptyStates.zeroDevices()
+    val noResults = EmptyStates.noSearchResults(" printer ")
+    val noHistory = EmptyStates.noHistory()
+    val noWatched = EmptyStates.noWatchedDevices()
+    check(EmptyStates.overview(false, false, true) == noProfile)
+    check(EmptyStates.overview(true, false, true) == noScans)
+    check(EmptyStates.overview(true, false, false) == disconnected)
+    check(EmptyStates.overview(true, true, true) == null)
+    check(EmptyStates.history(false, 4) == noProfile)
+    check(EmptyStates.history(true, 0) == noHistory)
+    check(EmptyStates.history(true, 2) == null)
+    check(EmptyStates.devices(false, false, 0, "All", "", 0, true) == noProfile)
+    check(EmptyStates.devices(true, false, 0, "All", "", 0, true) == noScans)
+    check(EmptyStates.devices(true, false, 0, "All", "", 0, false) == disconnected)
+    check(EmptyStates.devices(true, true, 0, "All", "", 0, true) == zero)
+    check(EmptyStates.devices(true, true, 5, "All", "foo", 0, true) == EmptyStates.noSearchResults("foo"))
+    check(EmptyStates.devices(true, true, 5, "Watched", "", 0, true) == noWatched)
+    check(EmptyStates.devices(true, true, 5, "New", "", 0, true) == EmptyStates.noFilterMatches("New"))
+    check(EmptyStates.devices(true, true, 5, "All", "", 0, true) == EmptyStates.noFilterMatches("All"))
+    check(EmptyStates.devices(true, true, 5, "All", "", 1, true) == null)
+    check(EmptyStates.wifi(false) == disconnected)
+    check(EmptyStates.wifi(true) == null)
+    for (state in listOf(noProfile, noScans, disconnected, noResults, zero, noHistory, noWatched)) {
+        check(state.hasAction)
+        check(!state.actionLabel.isNullOrBlank())
+        check(state.action != EmptyAction.NONE)
+        check(state.title.isNotBlank() && state.body.isNotBlank())
+    }
+    check(disconnected.hasAction && disconnected.action == EmptyAction.OPEN_WIFI_SETTINGS)
+    check(noResults.action == EmptyAction.CLEAR_SEARCH && noResults.title.contains("' printer '"))
+    check(noResults.actionLabel == "Clear search")
+    check(zero.action == EmptyAction.RUN_SCAN)
+    check(noHistory.action == EmptyAction.GO_OVERVIEW)
+    check(noWatched.action == EmptyAction.VIEW_ALL_DEVICES)
+    check(zero.showWhyExplainer && disconnected.showWhyExplainer)
+    check(!noProfile.showWhyExplainer && !noScans.showWhyExplainer)
+    check(EmptyStates.whyExplainer.size == 3)
+    check(EmptyStates.whyExplainer.any { it.contains("isolation") })
+    check(EmptyStates.whyExplainer.any { it.contains("VPN") })
+    check(EmptyStates.whyExplainer.any { it.contains("AP isolation") })
+
+    check(!SignalHealth.isValid(null))
+    check(SignalHealth.isValid(-126))
+    check(SignalHealth.isValid(-1))
+    check(!SignalHealth.isValid(0))
+    check(!SignalHealth.isValid(-127))
+    check(SignalHealth.rating(null) == SignalRating.UNAVAILABLE)
+    check(SignalHealth.rating(-55) == SignalRating.EXCELLENT)
+    check(SignalHealth.rating(-56) == SignalRating.GOOD)
+    check(SignalHealth.rating(-67) == SignalRating.GOOD)
+    check(SignalHealth.rating(-68) == SignalRating.WEAK)
+    check(SignalHealth.rating(-80) == SignalRating.WEAK)
+    check(SignalHealth.rating(-81) == SignalRating.VERY_WEAK)
+    check(SignalHealth.rating(0) == SignalRating.UNAVAILABLE)
+    check(SignalHealth.format(-55) == "-55 dBm · Excellent")
+    check(SignalHealth.format(null) == "Unavailable")
+
+    val emptyTrend = SparklineData.fromSignals(emptyList())
+    check(emptyTrend.validCount == 0 && emptyTrend.points.isEmpty() && emptyTrend.segments.isEmpty())
+    check(emptyTrend.min == null && emptyTrend.max == null && emptyTrend.latest == null)
+    check(emptyTrend.trend == SignalTrend.UNKNOWN && !emptyTrend.hasEnough)
+    check(emptyTrend.summary.startsWith("Signal trend unavailable"))
+    check(emptyTrend.summary.contains(SparklineData.NOT_ENOUGH))
+
+    val oneTrend = SparklineData.fromSignals(listOf(-50))
+    check(oneTrend.validCount == 1 && oneTrend.hasEnough.not())
+    check(oneTrend.points.size == 1)
+    check(oneTrend.points.single() == SparkPoint(0.5f, 0.5f))
+    check(oneTrend.trend == SignalTrend.UNKNOWN)
+    check(oneTrend.summary.contains(SparklineData.NOT_ENOUGH))
+
+    val invalidTrend = SparklineData.fromSignals(listOf(null, 0, -127, 10))
+    check(invalidTrend.validCount == 0 && invalidTrend.segments.isEmpty())
+    check(invalidTrend.min == null && invalidTrend.trend == SignalTrend.UNKNOWN)
+
+    val risingTrend = SparklineData.fromSignals(listOf(-60, -70))
+    check(risingTrend.hasEnough)
+    check(risingTrend.samples == listOf(-70, -60))
+    check(risingTrend.latest == -60 && risingTrend.min == -70 && risingTrend.max == -60)
+    check(risingTrend.trend == SignalTrend.RISING)
+    check(risingTrend.summary == "Signal trend, rising, latest -60 dBm")
+    check(risingTrend.points.map { it?.x } == listOf(0f, 1f))
+    check(risingTrend.points.map { it?.y } == listOf(1f, 0f))
+    check(!SignalTrendMath.isFlat(risingTrend))
+
+    val fallingTrend = SparklineData.fromSignals(listOf(-70, -50))
+    check(fallingTrend.trend == SignalTrend.FALLING)
+    check(fallingTrend.latest == -70)
+    check(fallingTrend.summary == "Signal trend, falling, latest -70 dBm")
+    check(fallingTrend.points.map { it?.y } == listOf(0f, 1f))
+
+    val stableTrend = SparklineData.fromSignals(listOf(-60, -61, -62))
+    check(stableTrend.trend == SignalTrend.STABLE)
+    check(SignalTrendMath.isFlat(stableTrend))
+    check(SignalTrendMath.isFlat(SparklineData.fromSignals(listOf(-60, -60, -60))))
+
+    val gapSignals = listOf(-50, null, -55, -60, -65, -70, -75, -80, -85, -90, -95, -100)
+    val gapTrend = SparklineData.fromSignals(gapSignals)
+    check(gapTrend.validCount == 11 && gapTrend.hasEnough)
+    check(gapTrend.samples == gapSignals.reversed())
+    check(gapTrend.points.size == 12 && gapTrend.points[10] == null)
+    check(gapTrend.segments.size == 2)
+    check(gapTrend.segments[0].size == 10)
+    check(gapTrend.segments[1].size == 1)
+    check(gapTrend.trend == SignalTrend.RISING)
+    check(gapTrend.min == -100 && gapTrend.max == -50 && gapTrend.latest == -50)
+    check(gapTrend.points.filterNotNull().all { it.x in 0f..1f && it.y in 0f..1f })
+    check(SparklineData.fromSignals(listOf(-55, -55)).points.map { it?.y } == listOf(0.5f, 0.5f))
+
+    // --- duplicate review detection and manual safe merge ---
+    val dupBase = Inventory.create("dup", "Dup")
+    check(Duplicates.hints(dupBase, 0).isEmpty())
+    val cameraOld = Announcement(
+        "Camera-Hub",
+        "_http._tcp.",
+        "192.0.2.10",
+        source = "Router DNS",
+        identity = "Camera-Hub",
+        mac = "AA:BB:CC:DD:EE:01"
+    )
+    val dupOld = Inventory.append(dupBase, listOf(cameraOld), 100, null, null)
+    check(Duplicates.hints(dupOld, 0).isEmpty())
+    val officeCam = Announcement(
+        "Office-Cam",
+        "_http._tcp.",
+        "192.0.2.10",
+        source = "Router DNS",
+        identity = "Office-Cam",
+        mac = "AA:BB:CC:DD:EE:01"
+    )
+    val dupSplit = Inventory.append(dupOld, listOf(officeCam), 200, null, null)
+    val splitHints = Duplicates.hints(dupSplit, 0)
+    check(splitHints.size == 1)
+    check(splitHints.single() == DuplicateHint("d2", "d1", Duplicates.REASON_IP_MAC))
+    check(Duplicates.describe(Duplicates.REASON_IP_MAC) == "same IP and MAC")
+    // Never auto-merged: both devices remain until the user chooses.
+    check(dupSplit.getJSONObject("devices").has("d1") && dupSplit.getJSONObject("devices").has("d2"))
+    val splitRows = Inventory.compare(dupSplit, 0, 1)
+    check(splitRows.any { it.data.getString("id") == "d2" && it.status == "New" })
+    check(splitRows.any { it.data.getString("id") == "d1" && it.status == "Not seen" })
+    check(Duplicates.hints(dupSplit, 1).isEmpty())
+    check(Duplicates.deviceName(dupSplit, "d2", 0) == "Office-Cam")
+    check(Duplicates.deviceName(dupSplit, "d1", 0) == "Camera-Hub")
+
+    // Weak/generic names and ordinary IP reuse must not raise hints.
+    val genericOld = Inventory.append(
+        Inventory.create("gen", "Gen"),
+        listOf(Announcement("Device", "_http._tcp.", "192.0.2.30", source = "Router DNS", identity = "Device")),
+        10,
+        null,
+        null
+    )
+    val genericNew = Inventory.append(
+        genericOld,
+        listOf(Announcement("Device", "_ipp._tcp.", "192.0.2.30", source = "Router DNS", identity = "Device")),
+        20,
+        null,
+        null
+    )
+    check(Duplicates.hints(genericNew, 0).isEmpty())
+    val routerOld = Inventory.append(
+        Inventory.create("router", "Router"),
+        listOf(Announcement("Router", "_http._tcp.", "192.0.2.31", source = "Router DNS", identity = "Router")),
+        10,
+        null,
+        null
+    )
+    val routerNew = Inventory.append(
+        routerOld,
+        listOf(Announcement("Router", "_ipp._tcp.", "192.0.2.31", source = "Router DNS", identity = "Router")),
+        20,
+        null,
+        null
+    )
+    check(Duplicates.hints(routerNew, 0).isEmpty())
+    val reuseOld = Inventory.append(
+        Inventory.create("reuse", "Reuse"),
+        listOf(Announcement("Printer-A", "_http._tcp.", "192.0.2.40", source = "Router DNS", identity = "Printer-A")),
+        10,
+        null,
+        null
+    )
+    val reuseNew = Inventory.append(
+        reuseOld,
+        listOf(Announcement("Laptop", "_http._tcp.", "192.0.2.40", source = "Router DNS", identity = "Laptop")),
+        20,
+        null,
+        null
+    )
+    check(Duplicates.hints(reuseNew, 0).isEmpty())
+    check(!Duplicates.isDistinctiveName("Device") && !Duplicates.isDistinctiveName("Router") &&
+        !Duplicates.isDistinctiveName("  ") && !Duplicates.isDistinctiveName("media device"))
+    check(Duplicates.isDistinctiveName("Camera-Hub"))
+
+    // Ambiguous identity keys: two devices own the key, so a third observation creates a new device.
+    val ambScan1 = Inventory.append(
+        Inventory.create("amb", "Amb"),
+        listOf(
+            Announcement("SharedCam", "_http._tcp.", "192.0.2.51", source = "mDNS", identity = "SharedCam"),
+            Announcement("SharedCam", "_http._tcp.", "192.0.2.52", source = "mDNS", identity = "SharedCam")
+        ),
+        100,
+        null,
+        null
+    )
+    check(ambScan1.getJSONObject("devices").length() == 2)
+    val ambScan2 = Inventory.append(
+        ambScan1,
+        listOf(Announcement("SharedCam", "_http._tcp.", "192.0.2.53", source = "mDNS", identity = "SharedCam")),
+        200,
+        null,
+        null
+    )
+    check(ambScan2.getJSONObject("devices").length() == 3)
+    val ambHints = Duplicates.hints(ambScan2, 0)
+    check(ambHints.size == 2)
+    check(ambHints.all { it.newId == "d3" && it.reason == Duplicates.REASON_SHARED_KEY })
+    check(ambHints.map { it.existingId }.toSet() == setOf("d1", "d2"))
+    check(Duplicates.describe(Duplicates.REASON_SHARED_KEY) == "shared service key")
+
+    // Keys evicted by the per-device identity cap are still recognized from older scan rows.
+    var evictProfile = Inventory.create("evict", "Evict")
+    for (round in 1..22) {
+        evictProfile = Inventory.append(
+            evictProfile,
+            listOf(
+                Announcement("Stable", "_http._tcp.", "192.0.2.60", source = "mDNS", identity = "Stable"),
+                Announcement("Service$round", "_ipp._tcp.", "192.0.2.60", source = "mDNS", identity = "Service$round")
+            ),
+            100L + round,
+            null,
+            null
+        )
+    }
+    val evictDevice = evictProfile.getJSONObject("devices").getJSONObject("d1")
+    val evictKeys = evictDevice.getJSONArray("keys")
+    check(evictKeys.length() == 20)
+    check(!evictKeys.toString().contains("\"Service1\""))
+    val evictedKeyBack = Inventory.append(
+        evictProfile,
+        listOf(Announcement("Service1", "_ipp._tcp.", "192.0.2.61", source = "mDNS", identity = "Service1")),
+        300,
+        null,
+        null
+    )
+    check(evictedKeyBack.getJSONObject("devices").has("d2"))
+    val evictHints = Duplicates.hints(evictedKeyBack, 0)
+    check(evictHints.size == 1 && evictHints.single().newId == "d2" &&
+        evictHints.single().existingId == "d1" && evictHints.single().reason == Duplicates.REASON_SHARED_KEY)
+
+    // Legacy scan rows without stored keys fall back to type + name when detecting eviction.
+    val legacyKeys = JSONArray()
+    for (round in 1..20) legacyKeys.put("[\"_x._tcp\",\"k$round\"]")
+    val legacyEvictDevice = testDevice("d1", 1, 1).put("keys", legacyKeys)
+    val legacyEvictRow = testRow("d1", "OldPrinter", "192.0.2.70", "Printer")
+        .put("types", JSONArray().put("_http._tcp"))
+    val legacyEvictProfile = testProfile(
+        "legacy-evict",
+        JSONObject().put("d1", legacyEvictDevice),
+        testScan(1, legacyEvictRow)
+    )
+    check(Duplicates.hints(legacyEvictProfile, 0).isEmpty())
+    val legacyEvictNext = Inventory.append(
+        legacyEvictProfile,
+        listOf(Announcement("OldPrinter", "_http._tcp.", "192.0.2.71", source = "mDNS", identity = "OldPrinter")),
+        2,
+        null,
+        null
+    )
+    val legacyEvictHints = Duplicates.hints(legacyEvictNext, 0)
+    check(legacyEvictHints.size == 1 && legacyEvictHints.single().newId == "d2" &&
+        legacyEvictHints.single().existingId == "d1" &&
+        legacyEvictHints.single().reason == Duplicates.REASON_SHARED_KEY)
+
+    // Dismissal is persistent, canonical and symmetric; hints never reappear for that pair.
+    val dismissed = Duplicates.dismiss(dupSplit, "d2", "d1")
+    check(Duplicates.hints(dismissed, 0).isEmpty())
+    check(Duplicates.hints(dupSplit, 0).size == 1)
+    check(dismissed.getJSONArray(Duplicates.DISMISSALS).length() == 1)
+    check(dismissed.getJSONArray(Duplicates.DISMISSALS).getString(0) == "d1|d2")
+    check(Duplicates.isDismissed(dismissed, "d1", "d2") && Duplicates.isDismissed(dismissed, "d2", "d1"))
+    val reverseDismiss = Duplicates.dismiss(dupSplit, "d1", "d2")
+    check(reverseDismiss.getJSONArray(Duplicates.DISMISSALS).getString(0) == "d1|d2")
+    val afterDismissScan = Inventory.append(dismissed, listOf(officeCam), 250, null, null)
+    check(afterDismissScan.getJSONArray(Duplicates.DISMISSALS).getString(0) == "d1|d2")
+    check(Duplicates.hints(afterDismissScan, 0).isEmpty())
+    check(Duplicates.hints(afterDismissScan, 1).isEmpty())
+
+    // Manual merge keeps survivor fields, fills empty fields, unions keys and rewrites history rows.
+    val mergeSource = JSONObject(dupSplit.toString())
+    val mergeD1 = mergeSource.getJSONObject("devices").getJSONObject("d1")
+    mergeD1.put("label", "Camera-Hub").put("note", "Hallway").put("first", 100L).put("last", 150L)
+    val mergeD2 = mergeSource.getJSONObject("devices").getJSONObject("d2")
+    mergeD2
+        .put("icon", "Media")
+        .put("note", "Back porch")
+        .put("vendor", "Example Cam")
+        .put("first", 200L)
+        .put("last", 300L)
+        .put("watch", true)
+    val mergeForward = Duplicates.merge(mergeSource, "d1", "d2")
+    val mergeBackward = Duplicates.merge(mergeSource, "d2", "d1")
+    check(mergeForward.changed && mergeForward.survivorId == "d1" && mergeForward.absorbedId == "d2")
+    check(mergeBackward.changed && mergeBackward.survivorId == "d1" && mergeBackward.absorbedId == "d2")
+    check(mergeForward.profile.toString() == mergeBackward.profile.toString())
+    check(mergeSource.getJSONObject("devices").has("d2"))
+    check(mergeSource.getJSONArray("scans").getJSONObject(0).getJSONArray("rows").getJSONObject(0)
+        .getString("id") == "d2")
+    val mergedProfile = mergeForward.profile
+    check(mergedProfile.getJSONObject("devices").length() == 1)
+    val mergedDevice = mergedProfile.getJSONObject("devices").getJSONObject("d1")
+    check(mergedDevice.getString("label") == "Camera-Hub")
+    check(mergedDevice.getString("icon") == "Media")
+    check(mergedDevice.getString("note") == "Hallway\nBack porch")
+    check(mergedDevice.getString("mac") == "AA:BB:CC:DD:EE:01")
+    check(mergedDevice.getString("vendor") == "Example Cam")
+    check(mergedDevice.getLong("first") == 100L && mergedDevice.getLong("last") == 300L)
+    check(mergedDevice.getBoolean("watch"))
+    val mergedKeys = mergedDevice.getJSONArray("keys")
+    check(mergedKeys.length() == 2)
+    check(mergedKeys.toString().contains("Camera-Hub") && mergedKeys.toString().contains("Office-Cam"))
+    val mergedCompare = Inventory.compare(mergedProfile, 0, 1)
+    check(mergedCompare.size == 1)
+    check(mergedCompare.single().data.getString("id") == "d1")
+    check(mergedCompare.single().status == "Seen")
+    check(Duplicates.hints(mergedProfile, 0).isEmpty())
+    val mergedScans = mergedProfile.getJSONArray("scans")
+    for (scanIndex in 0 until mergedScans.length()) {
+        val rows = mergedScans.getJSONObject(scanIndex).getJSONArray("rows")
+        for (rowIndex in 0 until rows.length()) {
+            check(rows.getJSONObject(rowIndex).getString("id") == "d1")
+        }
+    }
+
+    // Reverse/no-op cases: labelled newer device wins, repeated merges are idempotent.
+    val labelledNew = JSONObject(dupSplit.toString())
+    labelledNew.getJSONObject("devices").getJSONObject("d2").put("label", "Office-Cam")
+    val labelledMerge = Duplicates.merge(labelledNew, "d1", "d2")
+    check(labelledMerge.changed && labelledMerge.survivorId == "d2" && labelledMerge.absorbedId == "d1")
+    check(labelledMerge.profile.getJSONObject("devices").getJSONObject("d2").getString("label") == "Office-Cam")
+    check(labelledMerge.profile.getJSONObject("devices").length() == 1)
+    val labelledCompare = Inventory.compare(labelledMerge.profile, 0, 1)
+    check(labelledCompare.size == 1 && labelledCompare.single().status == "Seen")
+    check(Duplicates.survivorId(labelledNew, "d1", "d2") == "d2")
+    check(Duplicates.survivorId(labelledNew, "d2", "d1") == "d2")
+    val repeatMerge = Duplicates.merge(mergedProfile, "d1", "d2")
+    check(!repeatMerge.changed && repeatMerge.survivorId == "d1")
+    check(repeatMerge.profile.toString() == mergedProfile.toString())
+    val reversedRepeat = Duplicates.merge(mergedProfile, "d2", "d1")
+    check(!reversedRepeat.changed && reversedRepeat.survivorId == "d1")
+    val sameMerge = Duplicates.merge(mergedProfile, "d1", "d1")
+    check(!sameMerge.changed && sameMerge.error != null)
+    check(sameMerge.profile.toString() == mergedProfile.toString())
+    val missingMerge = Duplicates.merge(mergedProfile, "d9", "d8")
+    check(!missingMerge.changed && missingMerge.error != null)
+    check(missingMerge.profile.toString() == mergedProfile.toString())
+
+    // --- About this build metadata, fingerprints and update identity ---
+    val expectedQa = "05:6F:3A:4F:73:AD:67:EC:C5:A9:28:B9:C2:29:AA:B0:3D:EC:EB:2B:9E:DE:90:06:30:D7:73:D9:D2:59:CF:75"
+    check(BuildInfo.normalizeFingerprint(expectedQa) == expectedQa)
+    check(BuildInfo.normalizeFingerprint(expectedQa.lowercase().replace(":", "")) == expectedQa)
+    check(BuildInfo.normalizeFingerprint(" " + expectedQa.lowercase() + " ") == expectedQa)
+    check(BuildInfo.normalizeFingerprint("") == "")
+    check(BuildInfo.normalizeFingerprint(null) == "")
+    check(BuildInfo.normalizeFingerprint("not-a-fingerprint") == "")
+    check(BuildInfo.normalizeFingerprint("00:11") == "")
+    check(BuildInfo.certificateFingerprint(ByteArray(0)) ==
+        "E3:B0:C4:42:98:FC:1C:14:9A:FB:F4:C8:99:6F:B9:24:27:AE:41:E4:64:9B:93:4C:A4:95:99:1B:78:52:B8:55")
+    check(BuildInfo.certificateFingerprint("abc".toByteArray(Charsets.UTF_8)) ==
+        "BA:78:16:BF:8F:01:CF:EA:41:41:40:DE:5D:AE:22:23:B0:03:61:A3:96:17:7A:9C:B4:10:FF:61:F2:00:15:AD")
+    check(BuildInfo.signingStatus(expectedQa, expectedQa.lowercase().replace(":", "")) == SigningStatus.VERIFIED)
+    check(SigningStatus.VERIFIED.label == "Verified match")
+    val otherFingerprint = "00".repeat(32).chunked(2).joinToString(":")
+    check(BuildInfo.signingStatus(otherFingerprint, expectedQa) == SigningStatus.MISMATCH)
+    check(SigningStatus.MISMATCH.label == "Different signature")
+    check(BuildInfo.signingStatus(otherFingerprint, "") == SigningStatus.UNCONFIGURED)
+    check(BuildInfo.signingStatus(otherFingerprint, null) == SigningStatus.UNCONFIGURED)
+    check(BuildInfo.signingStatus(otherFingerprint, "malformed") == SigningStatus.UNCONFIGURED)
+    check(SigningStatus.UNCONFIGURED.label == "Expected signature not set")
+    check(BuildInfo.signingStatus("", expectedQa) == SigningStatus.UNAVAILABLE)
+    check(BuildInfo.signingStatus(null, expectedQa) == SigningStatus.UNAVAILABLE)
+    check(SigningStatus.UNAVAILABLE.label == "Signature unavailable")
+    val aboutVerified = BuildInfo.about(
+        "0.1.7",
+        8L,
+        "abc1234",
+        "2026-12-16T12:00:00Z",
+        expectedQa.lowercase(),
+        expectedQa
+    )
+    check(aboutVerified.versionName == "0.1.7" && aboutVerified.versionCode == "8")
+    check(aboutVerified.commit == "abc1234" && aboutVerified.timestamp == "2026-12-16T12:00:00Z")
+    check(aboutVerified.installedSignature == expectedQa && aboutVerified.expectedSignature == expectedQa)
+    check(aboutVerified.status == SigningStatus.VERIFIED)
+    check(BuildInfo.statusDescription(SigningStatus.VERIFIED).contains("matches"))
+    val aboutFallback = BuildInfo.about("", null, "", null, null, "")
+    check(aboutFallback.versionName == BuildInfo.UNAVAILABLE)
+    check(aboutFallback.versionCode == BuildInfo.UNAVAILABLE)
+    check(aboutFallback.commit == BuildInfo.UNAVAILABLE && aboutFallback.timestamp == BuildInfo.UNAVAILABLE)
+    check(aboutFallback.installedSignature == BuildInfo.UNAVAILABLE)
+    check(aboutFallback.expectedSignature == BuildInfo.NOT_CONFIGURED)
+    check(aboutFallback.status == SigningStatus.UNCONFIGURED)
+    val aboutMismatch = BuildInfo.about(
+        "0.1.7",
+        8L,
+        "Unavailable",
+        "Unavailable",
+        otherFingerprint,
+        expectedQa
+    )
+    check(aboutMismatch.status == SigningStatus.MISMATCH)
+    check(aboutMismatch.installedSignature == otherFingerprint)
+    check(BuildInfo.entryDescription("0.1.7") == "About this build, version 0.1.7")
+    check(BuildInfo.entryDescription("") == "About this build")
+    check(BuildInfo.UPDATE_IDENTITY_EXPLANATION.contains("different signature"))
+    check(BuildInfo.UPDATE_IDENTITY_EXPLANATION.contains("no network or auto-update calls"))
+    check(BuildInfo.SIGNING_CAVEAT.contains("does not prove authenticity"))
+
+    // --- v0.2.0 QA edge and regression coverage ---
+    // Design dark palette tokens and contrast on nested cards and status badges.
+    check(ThemePalette.DARK.background == 0xFF0E1B21.toInt())
+    check(ThemePalette.DARK.surface == 0xFF16282F.toInt())
+    check(ThemePalette.DARK.text == 0xFFEDF4F0.toInt())
+    check(ThemePalette.DARK.muted == 0xFFB9CFC6.toInt())
+    check(ThemePalette.DARK.outline == 0xFF2A4048.toInt())
+    check(ThemePalette.DARK.green == 0xFF7FD7C4.toInt())
+    check(ThemePalette.DARK.lime == 0xFFACF583.toInt())
+    check(ThemePalette.DARK.seenBadge == 0xFF0E3A32.toInt() && ThemePalette.DARK.seenText == 0xFF8FE3CF.toInt())
+    check(ThemePalette.DARK.returnedBadge == 0xFF4A3600.toInt() && ThemePalette.DARK.returnedText == 0xFFFFD97A.toInt())
+    check(ThemePalette.DARK.absentBadge == 0xFF24373D.toInt() && ThemePalette.DARK.absentText == 0xFFC4D4CC.toInt())
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.muted, ThemePalette.DARK.cardTint))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.green, ThemePalette.DARK.cardTint))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.lime, ThemePalette.DARK.chrome))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.onChrome, ThemePalette.DARK.chrome))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.warning, ThemePalette.DARK.surface))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.text, ThemePalette.DARK.returnedBadge))
+    check(ThemeContrast.meetsBodyText(ThemePalette.DARK.muted, ThemePalette.DARK.returnedBadge))
+
+    // Stable watched device with an IP change is present in both scans: no alert.
+    val stableWatchProfile = testProfile(
+        "stable-watch",
+        JSONObject().put("d1", testDevice("d1", 1, 200, label = "NAS", icon = "Storage", watch = true)),
+        testScan(200, testRow("d1", "NAS", "192.0.2.22", "Storage")),
+        testScan(100, testRow("d1", "NAS", "192.0.2.21", "Storage"))
+    )
+    val stableWatchChanges = Watchlist.changes(stableWatchProfile, 0, 1)
+    check(!stableWatchChanges.hasChanges && !stableWatchChanges.baseline)
+    check(Watchlist.entries(stableWatchProfile, 0, 1).single().ip == "192.0.2.22")
+
+    // Multiple pinned baselines: the newest pinned scan anchors unexpected devices.
+    val multiPinScans = listOf(
+        testScan(40,
+            testRow("d1", "Router", "192.0.2.1", "Router"),
+            testRow("d2", "Mystery", "192.0.2.2", "Device")
+        ),
+        testScan(30, testRow("d1", "Router", "192.0.2.1", "Router")).put("pinned", true),
+        testScan(20, testRow("d1", "Router", "192.0.2.1", "Router")).put("pinned", true),
+        testScan(10, testRow("d1", "Router", "192.0.2.1", "Router"))
+    )
+    val multiPinDevices = JSONObject()
+        .put("d1", testDevice("d1", 10, 40, label = "Router", icon = "Router"))
+        .put("d2", testDevice("d2", 40, 40, label = "Mystery"))
+    val multiPinProfile = testProfile("multipin", multiPinDevices, *multiPinScans.toTypedArray())
+    val multiPinUnexpected = Baseline.unexpectedDevices(multiPinProfile, 0)
+    check(multiPinUnexpected.hasBaseline && multiPinUnexpected.baselineIndex == 1)
+    check(multiPinUnexpected.devices.map { it.id } == listOf("d2"))
+    check(Baseline.defaultBaselineIndex(multiPinScans, 0) == 1)
+    check(Baseline.defaultBaselineIndex(multiPinScans, 2) == 1)
+    check(Baseline.defaultBaselineIndex(multiPinScans, 1) == 2)
+
+    // Retain helper must not mutate its input list or scan objects.
+    val retainInput = (1..6).map { testScan(it.toLong()).put("pinned", it == 1) }.toMutableList()
+    val retainBefore = retainInput.joinToString { it.toString() }
+    val retainSelected = Baseline.retainScans(retainInput, 3)
+    check(retainInput.size == 6)
+    check(retainInput.joinToString { it.toString() } == retainBefore)
+    check(retainSelected.size == 3 && retainSelected.any { it.optLong("at") == 1L })
+
+    // Profile normalization must still enforce the 50-scan and pinned soft caps.
+    val overPinnedScans = JSONArray()
+    for (time in 1..55) overPinnedScans.put(testScan(time.toLong()).put("pinned", true))
+    val overPinnedProfile = JSONObject()
+        .put("id", "overpin")
+        .put("name", "Overpin")
+        .put("sequence", 0)
+        .put("devices", JSONObject())
+        .put("scans", overPinnedScans)
+    val overPinnedNormalized = ProfileSafety.normalize(overPinnedProfile)
+    check(overPinnedNormalized.issues.contains("too_many_scans"))
+    val overPinnedKept = overPinnedNormalized.profile!!.getJSONArray("scans")
+    check(overPinnedKept.length() <= Inventory.MAX_SCANS)
+    check(Baseline.pinnedCount(overPinnedNormalized.profile!!) <= Baseline.MAX_PINNED)
+    check(overPinnedKept.length() == Inventory.MAX_SCANS)
+    val overPinnedTimes = (0 until overPinnedKept.length()).map { overPinnedKept.getJSONObject(it).optLong("at") }
+    check(overPinnedTimes == (55L downTo 6L).toList())
+    val overPinnedPinnedTimes = (0 until overPinnedKept.length())
+        .map { overPinnedKept.getJSONObject(it) }
+        .filter { Baseline.isPinned(it) }
+        .map { it.optLong("at") }
+        .toSet()
+    check(overPinnedPinnedTimes == setOf(51L, 52L, 53L, 54L, 55L))
+    check((0 until overPinnedKept.length()).none { overPinnedKept.getJSONObject(it).has("pinned") && !Baseline.isPinned(overPinnedKept.getJSONObject(it)) })
+    check(overPinnedScans.length() == 55 && overPinnedScans.getJSONObject(0).optBoolean("pinned"))
+
+    // Port inspection merge keeps unrelated device fields and leaves the input profile untouched.
+    val fieldDevice = testDevice("d1", 1, 1, label = "NAS", note = "Keep me", icon = "Storage")
+    val fieldProfile = testProfile(
+        "fields",
+        JSONObject().put("d1", fieldDevice),
+        testScan(10, testRow("d1", "NAS", "192.0.2.10"))
+    )
+    val fieldMerged = PortInspector.merge(fieldProfile, "d1", 1234L, portResults)!!
+    val fieldMergedDevice = fieldMerged.getJSONObject("devices").getJSONObject("d1")
+    check(fieldMergedDevice.getString("label") == "NAS")
+    check(fieldMergedDevice.getString("note") == "Keep me")
+    check(fieldMergedDevice.getString("icon") == "Storage")
+    check(fieldMergedDevice.getLong("first") == 1L && fieldMergedDevice.getLong("last") == 1L)
+    check(!fieldProfile.getJSONObject("devices").getJSONObject("d1").has(PortInspector.DEVICE_KEY))
+
+    // Manual merge preserves inspection and confirmation metadata and clears absorbed hints in every scan.
+    val mergeExtrasSource = JSONObject(dupSplit.toString())
+    mergeExtrasSource.getJSONObject("devices").getJSONObject("d1").put("lastConfirmedAt", 150L)
+    val mergeExtrasD2 = mergeExtrasSource.getJSONObject("devices").getJSONObject("d2")
+    mergeExtrasD2.put("lastConfirmedAt", 250L)
+    mergeExtrasD2.put(PortInspector.DEVICE_KEY, JSONObject().put("at", 333L).put("open", JSONArray().put(443)))
+    mergeExtrasSource.getJSONArray("scans").getJSONObject(1)
+        .put(Duplicates.SCAN_HINTS, JSONArray().put(JSONObject().put("newId", "d2").put("existingId", "d1").put("reason", "shared-ip-mac")))
+    val mergeExtras = Duplicates.merge(mergeExtrasSource, "d1", "d2")
+    check(mergeExtras.changed && mergeExtras.survivorId == "d1")
+    val mergeExtrasSurvivor = mergeExtras.profile.getJSONObject("devices").getJSONObject("d1")
+    check(mergeExtrasSurvivor.getLong("lastConfirmedAt") == 250L)
+    check(PortInspector.parse(mergeExtrasSurvivor) == PortInspection(333L, listOf(443)))
+    check(PortInspector.parse(mergeExtrasSource.getJSONObject("devices").getJSONObject("d2")) ==
+        PortInspection(333L, listOf(443)))
+    for (scanIndex in 0 until mergeExtras.profile.getJSONArray("scans").length()) {
+        val scan = mergeExtras.profile.getJSONArray("scans").getJSONObject(scanIndex)
+        val hints = scan.optJSONArray(Duplicates.SCAN_HINTS)
+        if (hints != null) {
+            for (hintIndex in 0 until hints.length()) {
+                val hint = hints.getJSONObject(hintIndex)
+                check(hint.optString("newId") != "d2" && hint.optString("existingId") != "d2")
+            }
+        }
+    }
+
+    // New duplicate/dismissal metadata survives profile normalization and backup round-trips.
+    val dupNormalized = ProfileSafety.normalize(dupSplit).profile!!
+    check(Duplicates.hints(dupNormalized, 0).size == 1)
+    val dismissalNormalized = ProfileSafety.normalize(dismissed).profile!!
+    check(Duplicates.isDismissed(dismissalNormalized, "d1", "d2"))
+    check(Duplicates.hints(dismissalNormalized, 0).isEmpty())
+    val backupRoundTrip = BackupFormat.parse(BackupFormat.serialize(listOf(dupSplit), 1L, "test")) as? BackupParse.Success
+    check(backupRoundTrip != null)
+    check(backupRoundTrip?.let { Duplicates.hints(it.profiles.single(), 0).size } == 1)
+
+    // About falls back honestly when the compiled expected fingerprint is malformed.
+    val aboutMalformedExpected = BuildInfo.about(
+        "0.2.0",
+        9L,
+        "abc1234",
+        "2026-12-16T12:00:00Z",
+        expectedQa,
+        "not-a-fingerprint"
+    )
+    check(aboutMalformedExpected.status == SigningStatus.UNCONFIGURED)
+    check(aboutMalformedExpected.expectedSignature == BuildInfo.NOT_CONFIGURED)
+    check(aboutMalformedExpected.installedSignature == expectedQa)
+
+    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence, filter, enrichment, UPnP policy, MAC, Wake-on-LAN, timeline, regression, watchlist, pinned baseline, port inspector, profile safety, backup, restore, envelope, CSV, snapshot, theme, accessibility, onboarding, empty-state, signal-health, duplicate-review, manual-merge, About-build and QA-edge checks.")
 }
 
 private fun BackupParse.errorOrNull(): BackupError? = (this as? BackupParse.Failure)?.error
+
+private fun testScan(at: Long, vararg rows: JSONObject): JSONObject {
+    val array = JSONArray()
+    rows.forEach { array.put(it) }
+    return JSONObject().put("at", at).put("rows", array)
+}
+
+private fun testRow(
+    id: String,
+    name: String,
+    ip: String = "192.0.2.1",
+    kind: String = "Device"
+): JSONObject = JSONObject()
+    .put("id", id)
+    .put("name", name)
+    .put("ip", ip)
+    .put("types", JSONArray())
+    .put("kind", kind)
+    .put("sources", JSONArray())
+
+private fun testDevice(
+    id: String,
+    first: Long,
+    last: Long,
+    label: String = "",
+    icon: String = "",
+    note: String = "",
+    watch: Boolean? = null
+): JSONObject {
+    val device = JSONObject()
+        .put("id", id)
+        .put("first", first)
+        .put("last", last)
+        .put("keys", JSONArray())
+        .put("label", label)
+        .put("icon", icon)
+        .put("note", note)
+    if (watch != null) device.put("watch", watch)
+    return device
+}
+
+private fun testProfile(id: String, devices: JSONObject, vararg scans: JSONObject): JSONObject {
+    val array = JSONArray()
+    scans.forEach { array.put(it) }
+    return JSONObject()
+        .put("id", id)
+        .put("name", id)
+        .put("sequence", devices.length())
+        .put("devices", devices)
+        .put("scans", array)
+}

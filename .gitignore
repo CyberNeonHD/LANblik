@@ -13,6 +13,8 @@ local.properties
 # Signing material and packaged apps
 *.jks
 *.keystore
+*.p12
+*.pfx
 *.apk
 *.idsig
 

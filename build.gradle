@@ -1,1 +1,7 @@
 plugins { id 'com.android.application' version '8.13.0' apply false }
+
+tasks.register('verifyRelease') {
+    group = 'release'
+    description = 'Local-only release build verification and provenance recording. Never pushes, tags, merges or publishes.'
+    dependsOn ':app:verifyRelease'
+}

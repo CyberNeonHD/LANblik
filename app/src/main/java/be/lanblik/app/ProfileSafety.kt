@@ -69,7 +69,7 @@ object ProfileSafety {
             issues += "scan_order"
         }
         if (sorted.size > MAX_SCANS) issues += "too_many_scans"
-        val keptScans = sorted.take(MAX_SCANS)
+        val keptScans = Baseline.retainScans(sorted, MAX_SCANS)
         out.put("scans", JSONArray(keptScans))
 
         val rawDevices = input.opt("devices")

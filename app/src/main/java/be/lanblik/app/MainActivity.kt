@@ -10,6 +10,7 @@ import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Color
 import android.graphics.Typeface
@@ -32,6 +33,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -39,6 +41,7 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.DatagramSocket
@@ -90,14 +93,24 @@ class MainActivity : Activity() {
         val produce: () -> String
     )
 
-    private data class MenuAction(val label: String, val action: () -> Unit)
+    private data class MenuAction(
+        val label: String,
+        val description: String? = null,
+        val action: () -> Unit
+    )
 
     /** 0 = Overview, 1 = Devices, 2 = History, 3 = Wi-Fi. */
     private var tab = 0
     private var index = 0
     private var base = 1
+    private var baseManual = false
     private var query = ""
     private var filter = "All"
+
+    private data class WatchNotice(val profileId: String, val changes: WatchChanges)
+    private var watchNotice: WatchNotice? = null
+    private var portProbe: PortProbe? = null
+    private var portDialog: AlertDialog? = null
 
     private var scan: Discovery? = null
     private var confirmedSession = ""
@@ -134,20 +147,33 @@ class MainActivity : Activity() {
         "Home" to "⌂"
     )
 
-    private val ink = Color.rgb(16, 36, 46)
-    private val green = Color.rgb(0, 105, 93)
-    private val paper = Color.rgb(243, 247, 245)
-    private val lime = Color.rgb(172, 245, 131)
-    private val muted = Color.rgb(96, 120, 112)
-    private val outline = Color.rgb(216, 229, 223)
-    private val warning = Color.rgb(138, 90, 28)
-    private val cardTint = Color.rgb(247, 250, 249)
-    private val navIdle = Color.rgb(183, 207, 198)
-    private val seenBadge = Color.rgb(225, 245, 238)
-    private val returnedBadge = Color.rgb(255, 238, 196)
-    private val returnedText = Color.rgb(120, 84, 0)
-    private val absentBadge = Color.rgb(235, 241, 238)
-    private val absentText = Color.rgb(100, 120, 112)
+    private var palette = ThemePalette.LIGHT
+    private var onboardingDismissed = false
+    private val uiPrefs by lazy { getSharedPreferences(Onboarding.PREFS_NAME, MODE_PRIVATE) }
+
+    private val ink get() = palette.text
+    private val green get() = palette.green
+    private val paper get() = palette.background
+    private val lime get() = palette.lime
+    private val muted get() = palette.muted
+    private val outline get() = palette.outline
+    private val warning get() = palette.warning
+    private val cardTint get() = palette.cardTint
+    private val navIdle get() = palette.navIdle
+    private val seenBadge get() = palette.seenBadge
+    private val returnedBadge get() = palette.returnedBadge
+    private val returnedText get() = palette.returnedText
+    private val absentBadge get() = palette.absentBadge
+    private val absentText get() = palette.absentText
+    private val surface get() = palette.surface
+    private val onAccent get() = palette.onAccent
+    private val onChrome get() = palette.onChrome
+    private val chrome get() = palette.chrome
+    private val seenText get() = palette.seenText
+    private val limeSecondary get() = palette.limeSecondaryText
+    private val rippleColor get() = ColorStateList.valueOf(palette.ripple)
+    private val rippleOnAccent get() = ColorStateList.valueOf(palette.rippleOnAccent)
+    private val chromeInactiveRipple get() = ColorStateList.valueOf(palette.chromeInactiveRipple)
 
     /** Snapshot of the current Wi-Fi link. */
     private data class Radio(
@@ -189,11 +215,37 @@ class MainActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        syncPalette()
+        onboardingDismissed = uiPrefs.getBoolean(Onboarding.DISMISSED_KEY, false)
         openDatabase()
         buildLayout()
         registerBackHandler()
         radio = readRadio()
         render()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncPalette()
+        if (visible) render()
+    }
+
+    private fun syncPalette() {
+        val night = ThemeContrast.isNightMode(resources.configuration.uiMode)
+        palette = ThemePalette.forNight(night)
+        window?.let { window ->
+            window.decorView.setBackgroundColor(palette.background)
+            window.statusBarColor = palette.background
+            window.navigationBarColor = palette.background
+            window.insetsController?.setSystemBarsAppearance(
+                if (night) 0 else {
+                    WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                },
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            )
+        }
     }
 
     override fun onStart() {
@@ -225,6 +277,10 @@ class MainActivity : Activity() {
         visible = false
         handler.removeCallbacks(refresh)
         scan?.cancel()
+        portProbe?.cancel()
+        portProbe = null
+        runCatching { portDialog?.dismiss() }
+        portDialog = null
         val copy = synchronized(wakeSockets) { wakeSockets.toList() }
         copy.forEach { runCatching { it.close() } }
         super.onStop()
@@ -304,7 +360,7 @@ class MainActivity : Activity() {
         nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(6), dp(6), dp(6), dp(6))
-            background = panel(ink, 24)
+            background = panel(chrome, 24)
             elevation = dp(10).toFloat()
         }
         root.addView(nav, LinearLayout.LayoutParams(-1, -2).apply {
@@ -379,14 +435,20 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- render
 
     private fun render() {
+        syncPalette()
+        root.setBackgroundColor(paper)
         content.removeAllViews()
         nav.removeAllViews()
         probeRowViews.clear()
         sweepCounterView = null
 
         label(content, "LANblik", 26, green, bold = true)
-        button(content, profile?.optString("name") ?: "Network profiles") { profilesMenu() }
-        label(content, tabs[tab], 28, ink, bold = true)
+        button(
+            content,
+            profile?.optString("name") ?: "Network profiles",
+            description = "Open profiles menu, current profile ${profile?.optString("name") ?: "none"}"
+        ) { profilesMenu() }
+        label(content, tabs[tab], 28, ink, bold = true).isAccessibilityHeading = true
 
         when (tab) {
             0 -> overview()
@@ -398,7 +460,9 @@ class MainActivity : Activity() {
     }
 
     private fun overview() {
+        if (Onboarding.shouldShow(onboardingDismissed)) onboardingCard()
         overviewHero()
+        networkHealthCard()
         scanAction()
         if (selectedQuarantined) recoveryBanner()
         if (scan != null) scanProgress()
@@ -407,42 +471,194 @@ class MainActivity : Activity() {
         val current = profile
         if (current == null) {
             if (quarantinedCount > 0 && profiles.isEmpty()) {
-                label(content, "No readable profiles are available. You can create a new profile and start scanning again.")
-                button(content, "Create profile", accent = true) { editProfileName(rename = false) }
-            } else {
-                label(content, "Choose a profile to save your first scan.")
+                label(content, "No readable profiles are available. You can create a new profile and start scanning again.", 13, warning)
             }
+            emptyState(EmptyStates.noProfile())
             shareSnapshotEntry(hasScan = false)
             return
         }
         val latest = current.optJSONArray("scans")?.optJSONObject(0)
         if (latest == null) {
-            label(content, "Your first scan creates a baseline.")
+            emptyState(EmptyStates.overview(true, false, radio.network != null)!!)
             shareSnapshotEntry(hasScan = false)
             return
         }
 
-        label(content, "Last scan", 20, ink, bold = true)
+        watchBanner(current)
+        duplicateReviewCard(current, 0)
+        label(content, "Last scan", 20, ink, bold = true).isAccessibilityHeading = true
         label(content, stamp(latest.optLong("at", 0L)))
-        stats(Inventory.compare(current, 0, 1))
+        val compareBase = comparisonBase(current, 0)
+        stats(Inventory.compare(current, 0, compareBase))
+        watchlistCard(current, compareBase)
+        baselineCard(current)
         val deviceCount = latest.optJSONArray("rows")?.length() ?: 0
         diagnosticsCard(latest, deviceCount)
         shareSnapshotEntry(hasScan = true)
 
         if (deviceCount == 0) {
-            label(
-                content,
-                "No devices were found in this scan. Guest Wi-Fi or client isolation can block device-to-device traffic. See Scan diagnostics in History for what each probe reported.",
-                13,
-                warning
-            )
+            emptyState(EmptyStates.zeroDevices())
+        }
+    }
+
+    private fun onboardingCard() {
+        val card = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(16), dp(14), dp(16), dp(12))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val heading = label(card, Onboarding.HEADING, 16, ink, bold = true)
+        heading.isAccessibilityHeading = true
+        heading.contentDescription = Onboarding.contentDescription()
+        Onboarding.steps.forEach { step ->
+            val line = label(card, "${step.number}. ${step.text}", 14, ink)
+            line.setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        card.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        dialogButton(actions, "Run scan", accent = true, description = "Run your first scan") {
+            confirmScan()
+        }
+        dialogButton(actions, "Dismiss", accent = false, description = "Dismiss getting started") {
+            onboardingDismissed = true
+            uiPrefs.edit().putBoolean(Onboarding.DISMISSED_KEY, true).apply()
+            announce("Getting started dismissed.")
+            render()
+        }
+    }
+
+    private fun emptyState(state: EmptyState, parent: LinearLayout = content) {
+        val card = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(18), dp(18), dp(18), dp(14))
+            gravity = Gravity.CENTER_HORIZONTAL
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        parent.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        card.addView(TextView(this).apply {
+            text = state.icon
+            textSize = 30f
+            setTextColor(green)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(dp(56), dp(56)))
+        val title = TextView(this).apply {
+            text = state.title
+            textSize = 18f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            isAccessibilityHeading = true
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(8), 0, 0)
+        }
+        card.addView(title)
+        val body = TextView(this).apply {
+            text = state.body
+            textSize = 14f
+            setTextColor(ink)
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(6), 0, 0)
+        }
+        card.addView(body)
+        if (state.showWhyExplainer) {
+            val explainerTitle = TextView(this).apply {
+                text = EmptyStates.WHY_EXPLAINER_TITLE
+                textSize = 13f
+                setTextColor(green)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.START
+                setPadding(0, dp(12), 0, dp(2))
+            }
+            card.addView(explainerTitle)
+            state.whyExplainer.forEach { line ->
+                val item = TextView(this).apply {
+                    text = "• $line"
+                    textSize = 13f
+                    setTextColor(muted)
+                    setLineSpacing(dp(2).toFloat(), 1f)
+                    setPadding(0, dp(2), 0, dp(2))
+                }
+                card.addView(item, LinearLayout.LayoutParams(-1, -2))
+            }
+        }
+        if (state.hasAction && state.actionLabel != null) {
+            button(
+                card,
+                state.actionLabel,
+                accent = true,
+                description = state.actionLabel
+            ) { performEmptyAction(state.action) }
+        }
+    }
+
+    private fun performEmptyAction(action: EmptyAction) {
+        when (action) {
+            EmptyAction.CREATE_PROFILE -> editProfileName(rename = false)
+            EmptyAction.RUN_SCAN -> confirmScan()
+            EmptyAction.CLEAR_SEARCH -> {
+                query = ""
+                render()
+            }
+            EmptyAction.OPEN_WIFI_SETTINGS -> startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+            EmptyAction.VIEW_ALL_DEVICES -> {
+                filter = "All"
+                query = ""
+                render()
+            }
+            EmptyAction.GO_OVERVIEW -> go(0)
+            EmptyAction.NONE -> Unit
+        }
+    }
+
+    private fun scanSignals(profileJson: JSONObject?): List<Int?> =
+        profileJson?.optJSONArray("scans")?.let { scans ->
+            (0 until scans.length()).map { position ->
+                val scan = scans.optJSONObject(position) ?: return@map null
+                (scan.opt("signal") as? Number)?.toInt()
+            }
+        }.orEmpty()
+
+    private fun networkHealthCard() {
+        val spark = SparklineData.fromSignals(scanSignals(profile))
+        val card = column().apply {
+            background = panel(surface, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val heading = label(card, "This network", 15, ink, bold = true)
+        heading.isAccessibilityHeading = true
+        detailRow(card, "SSID", radio.name.ifEmpty { if (radio.network != null) "Hidden network" else "Unavailable" })
+        detailRow(card, "Band", radio.band)
+        detailRow(card, "Signal", SignalHealth.format(radio.signal))
+        detailRow(card, "Gateway", radio.gateway.ifEmpty { "Unavailable" })
+        detailRow(card, "DNS", radio.dns.ifEmpty { "Unavailable" })
+        val trendHeading = label(card, "Signal trend", 13, green, bold = true)
+        trendHeading.setPadding(0, dp(8), 0, dp(2))
+        if (spark.hasEnough) {
+            val sparkView = SparklineView(this, spark, green, green)
+            sparkView.contentDescription = spark.summary
+            card.addView(sparkView, LinearLayout.LayoutParams(-1, dp(36)))
+            val caption = label(card, spark.summary, 12, muted)
+            caption.setLineSpacing(dp(2).toFloat(), 1f)
+        } else {
+            val caption = label(card, SparklineData.NOT_ENOUGH, 12, muted)
+            caption.setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        val checklist = label(card, "If devices are missing", 13, green, bold = true)
+        checklist.setPadding(0, dp(10), 0, dp(2))
+        EmptyStates.whyExplainer.forEach { line ->
+            val item = label(card, "• $line", 12, muted)
+            item.setLineSpacing(dp(2).toFloat(), 1f)
         }
     }
 
     private fun recoveryBanner() {
         val card = column().apply {
             background = panel(returnedBadge, 16)
-            setPadding(dp(14), dp(10), dp(14), dp(4))
+            setPadding(dp(14), dp(10), dp(14), dp(8))
         }
         content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
         label(card, "LANblik recovered safely", 15, returnedText, bold = true).isAccessibilityHeading = true
@@ -457,7 +673,7 @@ class MainActivity : Activity() {
 
     private fun attentionCard() {
         val card = column().apply {
-            background = panel(Color.WHITE, 16)
+            background = panel(surface, 16)
             setPadding(dp(14), dp(10), dp(14), dp(6))
         }
         content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
@@ -516,7 +732,7 @@ class MainActivity : Activity() {
             if (tab == 1) {
                 showShareDialog(current, index, base, filter, query)
             } else {
-                showShareDialog(current, 0, 1, "All", "")
+                showShareDialog(current, 0, comparisonBase(current, 0), "All", "")
             }
         }
         if (!hasScan) label(content, "Run a scan first to share a snapshot.", 13, muted)
@@ -524,18 +740,18 @@ class MainActivity : Activity() {
 
     private fun overviewHero() {
         val hero = column().apply {
-            background = panel(ink)
+            background = panel(chrome)
             setPadding(dp(18), dp(14), dp(18), dp(14))
         }
-        content.addView(hero)
+        content.addView(hero, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
         val title = radio.name.ifEmpty { if (radio.network != null) "Current Wi-Fi" else "Wi-Fi disconnected" }
-        label(hero, title, 21, Color.WHITE, bold = true)
+        label(hero, title, 21, onChrome, bold = true)
         val details = listOfNotNull(
-            radio.signal?.let { "$it dBm" },
+            radio.signal?.let { SignalHealth.format(it) },
             radio.frequency?.let { radio.band }
         ).joinToString("   ·   ")
-        label(hero, details, 24, Color.WHITE)
+        label(hero, details.ifEmpty { "Signal unavailable" }, 20, onChrome)
         label(hero, radio.status, 14, lime)
     }
 
@@ -557,7 +773,7 @@ class MainActivity : Activity() {
 
     private fun scanProgress() {
         val card = column().apply {
-            background = panel(Color.WHITE, 16)
+            background = panel(surface, 16)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
@@ -719,7 +935,7 @@ class MainActivity : Activity() {
 
     private fun diagnosticsCard(scan: JSONObject, deviceCount: Int) {
         val card = column().apply {
-            background = panel(Color.WHITE, 16)
+            background = panel(surface, 16)
             setPadding(dp(14), dp(10), dp(14), dp(10))
         }
         content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
@@ -760,15 +976,24 @@ class MainActivity : Activity() {
                 val count = rows.count {
                     if (state == "Visible") it.status != "Not seen" else it.status == state
                 }
+                val visible = state == "Visible"
                 val card = column().apply {
-                    background = panel(if (state == "Visible") lime else Color.WHITE, 16)
+                    background = RippleDrawable(
+                        rippleColor,
+                        panel(if (visible) lime else surface, 16),
+                        null
+                    )
                     setPadding(dp(14), dp(10), dp(14), dp(10))
+                    minimumHeight = dp(56)
                     isClickable = true
                     isFocusable = true
+                    contentDescription = "$state, $count devices. Double tap to filter."
                     setOnClickListener { showDeviceFilter(state) }
                 }
-                label(card, count.toString(), 26, ink, bold = true)
-                label(card, state, 12, green)
+                label(card, count.toString(), 26, if (visible) onAccent else ink, bold = true)
+                    .importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                label(card, state, 12, if (visible) limeSecondary else green)
+                    .importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 line.addView(card, LinearLayout.LayoutParams(0, -2, 1f).apply {
                     if (position > 0) leftMargin = dp(8)
                 })
@@ -780,9 +1005,418 @@ class MainActivity : Activity() {
         tab = 1
         index = 0
         base = 1
+        baseManual = false
         query = ""
         filter = state
         render()
+    }
+
+    private fun scansOf(profileJson: JSONObject): List<JSONObject> =
+        profileJson.optJSONArray("scans")?.objects().orEmpty()
+
+    private fun comparisonBase(profileJson: JSONObject, scanIndex: Int): Int {
+        val scans = scansOf(profileJson)
+        if (baseManual) return base
+        val baseline = Baseline.defaultBaselineIndex(scans, scanIndex)
+        return if (baseline >= 0) baseline else scans.size
+    }
+
+    private fun watchBanner(profileJson: JSONObject) {
+        val pending = watchNotice ?: return
+        if (pending.profileId != profileJson.optString("id") || !pending.changes.hasChanges) return
+        val card = column().apply {
+            background = panel(returnedBadge, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(8))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val title = label(card, pending.changes.summary(), 15, returnedText, bold = true)
+        title.isAccessibilityHeading = true
+        val body = label(card, "Watched device changes since the previous scan.", 13, ink)
+        body.setLineSpacing(dp(2).toFloat(), 1f)
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        card.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        dialogButton(actions, "View watched", accent = true, description = "View watched devices") {
+            watchNotice = null
+            tab = 1
+            index = 0
+            base = 1
+            baseManual = false
+            query = ""
+            filter = "Watched"
+            render()
+        }
+        dialogButton(actions, "Dismiss", accent = false, description = "Dismiss watch changes") {
+            watchNotice = null
+            render()
+        }
+    }
+
+    private fun watchlistCard(profileJson: JSONObject, compareBase: Int) {
+        val entries = Watchlist.entries(profileJson, 0, compareBase)
+        val card = column().apply {
+            background = panel(surface, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val heading = label(card, "Watchlist (${entries.size})", 15, ink, bold = true)
+        heading.isAccessibilityHeading = true
+        if (entries.isEmpty()) {
+            val hint = label(card, "No watched devices yet — tap ☆ on a device to pin it here.", 13, muted)
+            hint.setLineSpacing(dp(2).toFloat(), 1f)
+            return
+        }
+        for (entry in entries) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(48)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = RippleDrawable(
+                    rippleColor,
+                    pill(cardTint),
+                    null
+                )
+                isClickable = true
+                isFocusable = true
+            }
+            row.addView(TextView(this).apply {
+                text = icons[entry.kind] ?: "◇"
+                textSize = 20f
+                setTextColor(onAccent)
+                gravity = Gravity.CENTER
+                background = panel(lime, 12)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(40), dp(40)))
+            val titles = column().apply { setPadding(dp(10), 0, dp(8), 0) }
+            titles.addView(TextView(this).apply {
+                text = entry.name
+                textSize = 15f
+                setTextColor(ink)
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            val lastText = if (entry.lastSeenAt > 0L) stamp(entry.lastSeenAt) else ""
+            val subtitle = if (entry.present) {
+                val ipText = entry.ip.ifEmpty { "Address unavailable" }
+                if (lastText.isNotEmpty()) "$ipText · Last seen $lastText" else "$ipText · Last seen unavailable"
+            } else {
+                if (lastText.isNotEmpty()) "Missing since $lastText" else "Not seen in the latest scan"
+            }
+            titles.addView(TextView(this).apply {
+                text = subtitle
+                textSize = 12f
+                setTextColor(muted)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(2), 0, 0)
+            })
+            row.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
+            val (statusColor, statusText) = statusPalette(entry.status)
+            row.addView(badge(entry.status, statusColor, statusText))
+            val presence = if (entry.present) "present" else "not seen"
+            row.contentDescription = "${entry.name}, watched, $presence, ${entry.status}, $subtitle. " +
+                "Double tap for details."
+            row.setOnClickListener { openWatchDetail(profileJson, entry) }
+            card.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        }
+    }
+
+    private fun openWatchDetail(profileJson: JSONObject, entry: WatchEntry) {
+        val row = lastKnownRow(profileJson, entry.deviceId) ?: JSONObject()
+            .put("id", entry.deviceId)
+            .put("name", entry.name)
+            .put("ip", entry.ip)
+            .put("kind", entry.kind)
+            .put("types", JSONArray())
+            .put("sources", JSONArray())
+        detail(profileJson, ResultRow(row, entry.status))
+    }
+
+    private fun lastKnownRow(profileJson: JSONObject, deviceId: String): JSONObject? {
+        for (scan in scansOf(profileJson)) {
+            val rows = scan.optJSONArray("rows") ?: continue
+            for (position in 0 until rows.length()) {
+                val row = rows.optJSONObject(position) ?: continue
+                if (row.optString("id") == deviceId) return row
+            }
+        }
+        return null
+    }
+
+    private fun baselineCard(profileJson: JSONObject) {
+        val scans = scansOf(profileJson)
+        val unexpected = Baseline.unexpectedDevices(profileJson, 0)
+        val card = column().apply {
+            background = panel(surface, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val heading = label(card, "Pinned baseline", 15, ink, bold = true)
+        heading.isAccessibilityHeading = true
+        if (!unexpected.hasBaseline) {
+            val body = label(
+                card,
+                "No pinned baseline yet — pin a scan in History to compare against a known-good state.",
+                13,
+                muted
+            )
+            body.setLineSpacing(dp(2).toFloat(), 1f)
+            button(card, "Open History", accent = false) { go(2) }
+            return
+        }
+        val baselineScan = scans.getOrNull(unexpected.baselineIndex)
+        val dateText = baselineScan?.let { stamp(it.optLong("at", 0L)) } ?: stamp(unexpected.baselineAt)
+        val titleText = if (unexpected.count == 0) {
+            "No unexpected devices"
+        } else {
+            "Unexpected devices: ${unexpected.count}"
+        }
+        val title = label(card, titleText, 15, ink, bold = true)
+        title.contentDescription = "Unexpected devices, ${unexpected.count}, " +
+            "compared with pinned baseline from $dateText"
+        val note = label(card, "Compared with pinned baseline $dateText.", 13, muted)
+        note.setLineSpacing(dp(2).toFloat(), 1f)
+        if (unexpected.count > 0) {
+            val shown = unexpected.devices.take(4).joinToString(", ") { device ->
+                val address = if (device.ip.isNotEmpty()) " (${device.ip})" else ""
+                device.name + address
+            }
+            val more = if (unexpected.count > 4) " and ${unexpected.count - 4} more" else ""
+            val names = label(card, shown + more, 13, ink)
+            names.setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        button(
+            card,
+            "Compare devices",
+            accent = unexpected.count > 0,
+            description = "Compare latest scan with pinned baseline"
+        ) {
+            tab = 1
+            index = 0
+            base = 1
+            baseManual = false
+            query = ""
+            filter = "All"
+            render()
+        }
+    }
+
+    // ------------------------------------------------------- port inspector
+
+    private fun portStatusPalette(status: String): Pair<Int, Int> = when (status) {
+        PortStatus.OPEN -> seenBadge to seenText
+        PortStatus.FILTERED -> returnedBadge to returnedText
+        else -> absentBadge to absentText
+    }
+
+    private fun portResultRow(port: Int, status: String, description: String): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(40)
+            setPadding(dp(4), dp(6), dp(14), dp(6))
+            isFocusable = true
+        }
+        row.addView(TextView(this).apply {
+            text = PortInspector.rowTitle(port)
+            textSize = 14f
+            setTextColor(ink)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        val known = status == PortStatus.OPEN || status == PortStatus.CLOSED || status == PortStatus.FILTERED
+        val (backgroundColor, textColor) = if (known) {
+            portStatusPalette(status)
+        } else {
+            cardTint to muted
+        }
+        row.addView(badge(status, backgroundColor, textColor))
+        row.contentDescription = description
+        return row
+    }
+
+    private fun startPortInspection(
+        profileJson: JSONObject,
+        deviceId: String,
+        name: String,
+        host: String
+    ) {
+        if (portProbe != null) {
+            notice("An inspection is already running.")
+            return
+        }
+        val current = readRadio()
+        val network = current.network
+        if (network == null) {
+            val message = "Wi-Fi unavailable — connect to Wi-Fi to inspect ports."
+            notice(message)
+            announce(message)
+            return
+        }
+        if (host.isBlank()) {
+            val message = "No IP address for $name — port inspection needs an IPv4 address."
+            notice(message)
+            announce(message)
+            return
+        }
+        if (!PortInspector.isValidIPv4(host)) {
+            val message = "Port inspection works with IPv4 addresses only."
+            notice(message)
+            announce(message)
+            return
+        }
+
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        view.addView(TextView(this).apply {
+            text = "Port inspector"
+            textSize = 22f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+        })
+        view.addView(TextView(this).apply {
+            text = "$name · $host"
+            textSize = 13f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        })
+        view.addView(TextView(this).apply {
+            text = "On-demand only — routine scans never probe ports. " +
+                "Inspection is local and read-only; nothing is changed on your network."
+            textSize = 13f
+            setTextColor(muted)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(8), 0, 0)
+        })
+
+        val progress = TextView(this).apply {
+            text = "Checking ${PortInspector.PORTS.size} ports on this device…"
+            textSize = 14f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(12), 0, dp(4))
+        }
+        view.addView(progress)
+        val list = column()
+        view.addView(list, LinearLayout.LayoutParams(-1, -2))
+
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+
+        var finished = false
+        var activeProbe: PortProbe? = null
+        val resultsByPort = mutableMapOf<Int, PortResult>()
+        var lastAnnounce = 0L
+        lateinit var dialog: AlertDialog
+
+        fun renderRows(done: Boolean) {
+            list.removeAllViews()
+            if (done) {
+                val ordered = PortInspector.PORTS.mapNotNull { resultsByPort[it.port] }
+                for ((status, items) in PortInspector.grouped(ordered)) {
+                    list.addView(TextView(this).apply {
+                        text = "$status (${items.size})"
+                        textSize = 13f
+                        setTextColor(green)
+                        setTypeface(null, Typeface.BOLD)
+                        isAccessibilityHeading = true
+                        setPadding(0, dp(8), 0, dp(2))
+                    })
+                    for (result in items) {
+                        list.addView(portResultRow(
+                            result.port,
+                            result.status,
+                            PortInspector.contentDescription(result.port, result.status)
+                        ))
+                    }
+                }
+                if (ordered.isEmpty()) label(list, "No ports were checked.", 13, muted)
+            } else {
+                for (spec in PortInspector.PORTS) {
+                    val result = resultsByPort[spec.port]
+                    val status = result?.status ?: "Checking…"
+                    list.addView(portResultRow(
+                        spec.port,
+                        status,
+                        PortInspector.rowTitle(spec.port) + ", " + status.lowercase()
+                    ))
+                }
+            }
+        }
+
+        val cancelButton = dialogButton(
+            actions,
+            "Cancel",
+            accent = false,
+            description = "Cancel port inspection"
+        ) {
+            if (finished) {
+                dialog.dismiss()
+            } else {
+                activeProbe?.cancel()
+                activeProbe = null
+                portProbe = null
+                val message = "Inspection cancelled."
+                dialog.dismiss()
+                notice(message)
+                announce(message)
+            }
+        }
+
+        renderRows(done = false)
+
+        val listener = object : PortProbeListener {
+            override fun onPortProgress(completed: Int, total: Int, result: PortResult) {
+                if (finished) return
+                resultsByPort[result.port] = result
+                progress.text = "Checking ports… $completed of $total"
+                renderRows(done = false)
+                val now = System.currentTimeMillis()
+                if (now - lastAnnounce >= ANNOUNCE_INTERVAL_MS) {
+                    lastAnnounce = now
+                    announce("Port inspection, $completed of $total checked.")
+                }
+            }
+
+            override fun onPortsFinished(results: List<PortResult>) {
+                if (finished) return
+                finished = true
+                activeProbe = null
+                portProbe = null
+                resultsByPort.clear()
+                for (result in results) resultsByPort[result.port] = result
+                val summary = PortInspector.summary(results)
+                progress.text = summary
+                renderRows(done = true)
+                cancelButton.text = "Close"
+                cancelButton.contentDescription = "Close port inspection"
+                announce(summary)
+                val source = profile ?: profileJson
+                val updated = PortInspector.merge(source, deviceId, System.currentTimeMillis(), results)
+                if (updated != null && persist(updated)) {
+                    notice("Inspection saved.")
+                    render()
+                } else {
+                    notice("Could not save inspection result.")
+                }
+            }
+        }
+
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        dialog.setOnDismissListener {
+            activeProbe?.cancel()
+            activeProbe = null
+            portProbe = null
+            if (portDialog === dialog) portDialog = null
+        }
+        val probe = PortProbe(network, host, handler, listener)
+        activeProbe = probe
+        portProbe = probe
+        portDialog = dialog
+        styleDialog(dialog)
+        probe.start()
     }
 
     // -------------------------------------------------------------- profiles
@@ -811,39 +1445,86 @@ class MainActivity : Activity() {
         if (profiles.isNotEmpty()) actions += MenuAction("Export all profiles") { exportAllProfiles() }
         if (current != null) actions += MenuAction("Export devices as CSV") { exportCsv() }
         actions += MenuAction("Import backup") { importBackup() }
+        actions += MenuAction(
+            BuildInfo.ENTRY_TITLE,
+            description = BuildInfo.entryDescription(installedApk().versionName)
+        ) { showAboutBuild() }
 
-        AlertDialog.Builder(this)
-            .setTitle("Network profiles")
-            .setItems(actions.map { it.label }.toTypedArray()) { _, position ->
-                actions[position].action()
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        dialogHeader(view, "Network profiles")
+        lateinit var dialog: AlertDialog
+        actions.forEach { action ->
+            val row = TextView(this).apply {
+                text = action.label
+                textSize = 15f
+                setTextColor(ink)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                minimumHeight = dp(48)
+                isClickable = true
+                isFocusable = true
+                contentDescription = action.description ?: action.label
+                background = RippleDrawable(rippleColor, pill(surface), null)
+                setOnClickListener {
+                    dialog.dismiss()
+                    action.action()
+                }
             }
-            .show()
+            view.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        }
+        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(buttons, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        dialogButton(buttons, "Close", accent = false) { dialog.dismiss() }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
     }
 
     private fun selectProfile(position: Int) {
         profile = profiles.getOrNull(position) ?: return
         confirmedSession = ""
+        watchNotice = null
         go(0)
     }
 
     private fun editProfileName(rename: Boolean, after: (() -> Unit)? = null) {
         val field = EditText(this).apply {
+            hint = "Profile name"
+            contentDescription = "Profile name"
             setSingleLine()
             setText(if (rename) profile?.optString("name").orEmpty() else radio.name.ifEmpty { "Home" })
             selectAll()
+            setTextSize(15f)
+            setTextColor(ink)
+            setHintTextColor(muted)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            minimumHeight = dp(48)
+            background = pill(surface)
         }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(if (rename) "Rename profile" else "New profile")
-            .setView(field)
-            .setPositiveButton("Save", null)
-            .setNegativeButton("Cancel", null)
-            .show()
-
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        dialogHeader(view, if (rename) "Rename profile" else "New profile")
+        view.addView(field, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        val errorView = TextView(this).apply {
+            textSize = 13f
+            setTextColor(warning)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(8), 0, 0)
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        view.addView(errorView)
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        fun submit() {
             val name = field.text.toString().trim()
             if (!isValidProfileName(name, rename)) {
-                field.error = "Enter a unique name, up to 40 characters."
-                return@setOnClickListener
+                val message = "Enter a unique name, up to 40 characters."
+                field.error = message
+                errorView.text = message
+                errorView.visibility = View.VISIBLE
+                announce(message)
+                return
             }
             val existing = profile
             val updated = if (rename && existing != null) {
@@ -852,12 +1533,19 @@ class MainActivity : Activity() {
                 Inventory.create(UUID.randomUUID().toString(), name)
             }
             if (persist(updated)) {
+                val message = if (rename) "Profile renamed." else "Profile created."
                 dialog.dismiss()
                 confirmedSession = ""
+                announce(message)
                 go(0)
                 after?.invoke()
             }
         }
+        dialogButton(actions, "Cancel", accent = false) { dialog.dismiss() }
+        dialogButton(actions, "Save", accent = true) { submit() }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
     }
 
     private fun isValidProfileName(name: String, rename: Boolean): Boolean {
@@ -867,12 +1555,13 @@ class MainActivity : Activity() {
 
     private fun deleteProfile() {
         val current = profile ?: return
-        AlertDialog.Builder(this)
-            .setTitle("Delete " + current.optString("name") + "?")
-            .setMessage("Permanently remove this profile, scans and labels.")
-            .setNegativeButton("Keep", null)
-            .setPositiveButton("Delete") { _, _ -> performDelete(current) }
-            .show()
+        messageDialog(
+            title = "Delete " + current.optString("name") + "?",
+            message = "Permanently remove this profile, scans and labels.",
+            positiveLabel = "Delete",
+            negativeLabel = "Keep",
+            onPositive = { performDelete(current) }
+        )
     }
 
     private fun performDelete(target: JSONObject) {
@@ -882,6 +1571,7 @@ class MainActivity : Activity() {
         profiles.remove(target)
         profile = profiles.firstOrNull()
         confirmedSession = ""
+        watchNotice = null
         go(0)
     }
 
@@ -1227,11 +1917,10 @@ class MainActivity : Activity() {
     private fun handleImportResult(result: BackupParse) {
         when (result) {
             is BackupParse.Failure -> {
-                AlertDialog.Builder(this)
-                    .setTitle("Could not import")
-                    .setMessage(result.message + "\n\nNothing was changed.")
-                    .setPositiveButton("Close", null)
-                    .show()
+                messageDialog(
+                    title = "Could not import",
+                    message = result.message + "\n\nNothing was changed."
+                )
                 notice(result.message)
                 announce(result.message)
             }
@@ -1240,11 +1929,10 @@ class MainActivity : Activity() {
                     BackupImport.plan(result.profiles, profiles) { UUID.randomUUID().toString() }
                 }.getOrNull()
                 if (plan == null) {
-                    AlertDialog.Builder(this)
-                        .setTitle("Could not import")
-                        .setMessage("Not a valid LANblik backup.\n\nNothing was changed.")
-                        .setPositiveButton("Close", null)
-                        .show()
+                    messageDialog(
+                        title = "Could not import",
+                        message = "Not a valid LANblik backup.\n\nNothing was changed."
+                    )
                     notice("Not a valid LANblik backup.")
                     announce("Not a valid LANblik backup.")
                     return
@@ -1349,6 +2037,7 @@ class MainActivity : Activity() {
         profiles.addAll(0, plan.profiles)
         profile = plan.profiles.firstOrNull()
         confirmedSession = ""
+        watchNotice = null
         val names = plan.profiles.joinToString(", ") { it.optString("name") }
         val prefix = if (plan.profileCount == 1) {
             "Imported 1 profile"
@@ -1384,7 +2073,12 @@ class MainActivity : Activity() {
                     name.contains(activeQuery, ignoreCase = true) ||
                     row.optString("name").contains(activeQuery, ignoreCase = true) ||
                     ip.contains(activeQuery, ignoreCase = true)
-                Evidence.matchesFilter(result, activeFilter) && queryMatch
+                val filterMatch = if (activeFilter == "Watched") {
+                    Watchlist.isWatched(device)
+                } else {
+                    Evidence.matchesFilter(result, activeFilter)
+                }
+                filterMatch && queryMatch
             }
         }
         var includeIp = false
@@ -1413,8 +2107,8 @@ class MainActivity : Activity() {
                 minimumHeight = dp(48)
                 setPadding(dp(14), dp(8), dp(14), dp(8))
                 background = RippleDrawable(
-                    ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
-                    pill(Color.WHITE),
+                    rippleColor,
+                    pill(surface),
                     null
                 )
                 isClickable = true
@@ -1546,28 +2240,42 @@ class MainActivity : Activity() {
             return
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("Scan this Wi-Fi?")
-            .setMessage(
-                "Save this scan to " + target.getString("name") +
-                    "? Choose a separate profile for each network."
-            )
-            .setNegativeButton("Cancel", null)
-            .setNeutralButton("Profiles") { _, _ -> profilesMenu() }
-            .setPositiveButton("Scan") { _, _ ->
-                if (readRadio().session == current.session) {
-                    confirmedSession = current.session
-                    startScan(current, target)
-                } else {
-                    notice("Wi-Fi changed.")
-                }
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        dialogHeader(view, "Scan this Wi-Fi?")
+        view.addView(TextView(this).apply {
+            text = "Save this scan to " + target.getString("name") +
+                "? Choose a separate profile for each network."
+            textSize = 14f
+            setTextColor(ink)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(10), 0, 0)
+        })
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        dialogButton(actions, "Cancel", accent = false) { dialog.dismiss() }
+        dialogButton(actions, "Profiles", accent = false) {
+            dialog.dismiss()
+            profilesMenu()
+        }
+        dialogButton(actions, "Scan", accent = true) {
+            dialog.dismiss()
+            if (readRadio().session == current.session) {
+                confirmedSession = current.session
+                startScan(current, target)
+            } else {
+                notice("Wi-Fi changed.")
             }
-            .show()
+        }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
     }
 
     private fun startScan(current: Radio, target: JSONObject) {
         val network = current.network ?: return
         scanSession = current.session
+        watchNotice = null
         scanToken++
         val token = scanToken
         liveProbes = Probe.ALL.associateWith { LiveProbe(ProbePhase.PENDING) }
@@ -1621,6 +2329,11 @@ class MainActivity : Activity() {
                         diagnostics
                     )
                     if (persist(saved)) {
+                        val changes = Watchlist.changes(saved, 0, 1)
+                        if (!changes.baseline && changes.hasChanges) {
+                            watchNotice = WatchNotice(saved.optString("id"), changes)
+                            announce(changes.summary())
+                        }
                         notice(scanSummary(saved))
                         go(0)
                     }
@@ -1645,35 +2358,178 @@ class MainActivity : Activity() {
     }
 
     private fun history() {
-        val scans = profile?.optJSONArray("scans")?.objects().orEmpty()
-        if (scans.isEmpty()) {
-            label(content, "No saved scans.")
+        val current = profile
+        val scans = current?.optJSONArray("scans")?.objects().orEmpty()
+        if (current == null || scans.isEmpty()) {
+            EmptyStates.history(current != null, scans.size)?.let { emptyState(it) }
             return
         }
+        val pinnedCount = scans.count { Baseline.isPinned(it) }
+        if (pinnedCount > 0) {
+            val text = if (pinnedCount == 1) {
+                "1 pinned baseline. Default comparison uses the newest pinned scan."
+            } else {
+                "$pinnedCount pinned baselines. Default comparison uses the newest pinned scan."
+            }
+            label(content, text, 13, muted)
+        } else {
+            label(content, "Pin a scan as a known-good baseline so it survives the 50-scan limit.", 13, muted)
+        }
         scans.forEachIndexed { position, scan ->
-            val warnings = ScanDiagnostics.scanWarnings(scan)
-            val suffix = if (warnings.isNotEmpty()) " · check" else ""
-            val summary = stamp(scan.optLong("at", 0L)) + "   ·   " +
-                (scan.optJSONArray("rows")?.length() ?: 0) + " visible" + suffix
-            button(content, summary) { chooseComparison(scans, position) }
+            historyRow(current, scans, position, scan)
+        }
+    }
+
+    private fun historyRow(
+        profileJson: JSONObject,
+        scans: List<JSONObject>,
+        position: Int,
+        scan: JSONObject
+    ) {
+        val pinned = Baseline.isPinned(scan)
+        val at = scan.optLong("at", 0L)
+        val warnings = ScanDiagnostics.scanWarnings(scan)
+        val suffix = if (warnings.isNotEmpty()) " · check" else ""
+        val summary = stamp(at) + "   ·   " +
+            (scan.optJSONArray("rows")?.length() ?: 0) + " visible" + suffix
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        content.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+        val main = column().apply {
+            background = RippleDrawable(
+                rippleColor,
+                pill(surface),
+                null
+            )
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            minimumHeight = dp(48)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { chooseComparison(scans, position) }
+        }
+        val titleLine = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleLine.addView(TextView(this).apply {
+            text = summary
+            textSize = 15f
+            setTextColor(ink)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        if (pinned) {
+            titleLine.addView(
+                badge("Pinned", seenBadge, green),
+                LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) }
+            )
+        }
+        main.addView(titleLine)
+        if (pinned) {
+            main.addView(TextView(this).apply {
+                text = "Pinned baseline · kept beyond the 50-scan limit"
+                textSize = 12f
+                setTextColor(green)
+                setPadding(0, dp(2), 0, 0)
+            })
+        }
+        main.contentDescription = "$summary" +
+            (if (pinned) ", pinned baseline" else "") +
+            ". Double tap to compare or view diagnostics."
+        row.addView(main, LinearLayout.LayoutParams(0, -2, 1f))
+
+        val pinButton = TextView(this).apply {
+            text = if (pinned) "Unpin" else "Pin"
+            textSize = 14f
+            setTextColor(if (pinned) onAccent else ink)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            minimumHeight = dp(48)
+            minimumWidth = dp(56)
+            isFocusable = true
+            isClickable = true
+            isSelected = pinned
+            contentDescription = if (pinned) {
+                "Unpin baseline scan from ${stamp(at)}"
+            } else {
+                "Pin scan from ${stamp(at)} as baseline"
+            }
+            background = RippleDrawable(
+                if (pinned) rippleOnAccent else rippleColor,
+                pill(if (pinned) lime else surface),
+                null
+            )
+            setOnClickListener { togglePin(profileJson, scans, position) }
+        }
+        row.addView(pinButton, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
+    }
+
+    private fun togglePin(profileJson: JSONObject, scans: List<JSONObject>, position: Int) {
+        val scan = scans.getOrNull(position) ?: return
+        val at = scan.optLong("at", 0L)
+        val pinned = Baseline.isPinned(scan)
+        val result = Baseline.setPinned(profileJson, position, !pinned)
+        if (!result.ok) {
+            val message = result.error ?: "Could not update baseline."
+            notice(message)
+            announce(message)
+            return
+        }
+        if (persist(result.profile)) {
+            val message = if (pinned) {
+                "Baseline cleared for scan from ${stamp(at)}."
+            } else {
+                "Pinned scan from ${stamp(at)} as baseline."
+            }
+            notice(message)
+            announce(message)
+            render()
         }
     }
 
     private fun chooseComparison(scans: List<JSONObject>, selected: Int) {
         val choices = scans.drop(selected + 1).map { stamp(it.getLong("at")) } + "No comparison"
-        AlertDialog.Builder(this)
-            .setTitle("Compare with")
-            .setItems(choices.toTypedArray()) { _, choice ->
-                index = selected
-                base = selected + 1 + choice
-                tab = 1
-                query = ""
-                filter = "All"
-                render()
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        dialogHeader(view, "Compare with")
+        val list = column()
+        view.addView(list, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        lateinit var dialog: AlertDialog
+        choices.forEachIndexed { choice, label ->
+            val row = TextView(this).apply {
+                text = label
+                textSize = 15f
+                setTextColor(ink)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                minimumHeight = dp(48)
+                isClickable = true
+                isFocusable = true
+                contentDescription = "Compare with $label"
+                background = RippleDrawable(rippleColor, pill(surface), null)
+                setOnClickListener {
+                    dialog.dismiss()
+                    index = selected
+                    base = selected + 1 + choice
+                    baseManual = true
+                    tab = 1
+                    query = ""
+                    filter = "All"
+                    render()
+                }
             }
-            .setNeutralButton("Diagnostics") { _, _ -> showScanDiagnostics(scans[selected]) }
-            .setNegativeButton("Close", null)
-            .show()
+            list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        }
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        dialogButton(actions, "Close", accent = false) { dialog.dismiss() }
+        dialogButton(actions, "Diagnostics", accent = true) {
+            dialog.dismiss()
+            showScanDiagnostics(scans[selected])
+        }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
     }
 
     private fun showScanDiagnostics(scan: JSONObject) {
@@ -1722,7 +2578,8 @@ class MainActivity : Activity() {
         view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
         lateinit var dialog: AlertDialog
         dialogButton(actions, "Close", accent = true) { dialog.dismiss() }
-        dialog = AlertDialog.Builder(this).setView(view).create()
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
         styleDialog(dialog)
     }
 
@@ -1731,39 +2588,49 @@ class MainActivity : Activity() {
     private fun devices() {
         val current = profile
         if (current == null) {
-            label(content, "Select a profile first.")
+            emptyState(EmptyStates.noProfile())
             shareSnapshotEntry(hasScan = false)
             return
         }
         val selected = current.optJSONArray("scans")?.optJSONObject(index)
         if (selected == null) {
-            label(content, "No saved scans.")
+            emptyState(EmptyStates.devices(true, false, 0, filter, query, 0, radio.network != null)!!)
             shareSnapshotEntry(hasScan = false)
             return
         }
+        base = comparisonBase(current, index)
         label(content, stamp(selected.optLong("at", 0L)))
+        val scans = scansOf(current)
+        if (!baseManual && Baseline.defaultBaselineIsPinned(scans, index)) {
+            scans.getOrNull(base)?.let { pinned ->
+                label(content, "Compared with pinned baseline ${stamp(pinned.optLong("at", 0L))}", 13, green)
+            }
+        }
         shareSnapshotEntry(hasScan = true)
+        duplicateReviewCard(current, index)
 
         val search = EditText(this).apply {
             hint = "Search name or IP"
+            contentDescription = "Search devices by name or IP"
             setSingleLine()
             setText(query)
             setTextSize(15f)
             setTextColor(ink)
             setHintTextColor(muted)
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = pill(Color.WHITE)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            minimumHeight = dp(48)
+            background = pill(surface)
         }
         content.addView(search, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
 
-        val filters = listOf("All", "Visible", "New", "Returned", "Not seen", "Unconfirmed")
-        button(content, "Filter · $filter", accent = filter != "All") {
-            AlertDialog.Builder(this)
-                .setItems(filters.toTypedArray()) { _, choice ->
-                    filter = filters[choice]
-                    render()
-                }
-                .show()
+        val filters = listOf("All", "Visible", "New", "Returned", "Not seen", "Unconfirmed", "Watched")
+        button(
+            content,
+            "Filter · $filter",
+            accent = filter != "All",
+            description = "Filter devices, currently $filter"
+        ) {
+            showFilterDialog(filters)
         }
 
         val list = column()
@@ -1785,23 +2652,93 @@ class MainActivity : Activity() {
 
     private fun fillDeviceList(list: LinearLayout, rows: List<ResultRow>, profileJson: JSONObject) {
         list.removeAllViews()
-        for (result in rows) {
+        val matching = rows.filter { result ->
             val row = result.data
             val device = profileJson.getJSONObject("devices").getJSONObject(row.getString("id"))
             val name = device.optString("label").ifEmpty { row.getString("name") }
             val ip = row.optString("ip")
-            if (!matchesFilter(result) || !matchesQuery(name, row.getString("name"), ip)) continue
-
+            matchesFilter(result, profileJson) && matchesQuery(name, row.getString("name"), ip)
+        }
+        for (result in matching) {
+            val row = result.data
+            val device = profileJson.getJSONObject("devices").getJSONObject(row.getString("id"))
+            val name = device.optString("label").ifEmpty { row.getString("name") }
+            val ip = row.optString("ip")
             val kind = device.optString("icon").ifEmpty { row.optString("kind") }
             deviceRow(list, name, ip, icons[kind] ?: "◇", result.status, Evidence.ofRow(row)) {
                 detail(profileJson, result)
             }
         }
-        if (list.childCount == 0) label(list, "No matching devices.")
+        if (matching.isEmpty()) {
+            val state = EmptyStates.devices(
+                hasProfile = true,
+                hasScan = true,
+                totalDevices = rows.size,
+                filter = filter,
+                query = query,
+                matchingCount = matching.size,
+                wifiConnected = radio.network != null
+            )
+            if (state != null) emptyState(state, list)
+        }
     }
 
-    private fun matchesFilter(result: ResultRow): Boolean =
-        Evidence.matchesFilter(result, filter)
+    private fun showFilterDialog(filters: List<String>) {
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        val heading = TextView(this).apply {
+            text = "Filter devices"
+            textSize = 22f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+        }
+        view.addView(heading)
+        lateinit var dialog: AlertDialog
+        val list = column()
+        view.addView(list, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        filters.forEach { option ->
+            val selected = option == filter
+            val row = TextView(this).apply {
+                text = option
+                textSize = 15f
+                setTextColor(if (selected) onAccent else ink)
+                setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                minimumHeight = dp(48)
+                isFocusable = true
+                isClickable = true
+                isSelected = selected
+                contentDescription = if (selected) "$option, selected" else option
+                background = RippleDrawable(
+                    rippleColor,
+                    pill(if (selected) lime else surface),
+                    null
+                )
+                setOnClickListener {
+                    filter = option
+                    dialog.dismiss()
+                    announce("Showing $option devices.")
+                    render()
+                }
+            }
+            list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        }
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        dialogButton(actions, "Close", accent = false) { dialog.dismiss() }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
+    }
+
+    private fun matchesFilter(result: ResultRow, profileJson: JSONObject): Boolean {
+        if (filter == "Watched") {
+            val device = profileJson.optJSONObject("devices")?.optJSONObject(result.data.optString("id"))
+            return Watchlist.isWatched(device)
+        }
+        return Evidence.matchesFilter(result, filter)
+    }
 
     private fun matchesQuery(vararg values: String): Boolean =
         values.any { it.contains(query, ignoreCase = true) }
@@ -1819,7 +2756,24 @@ class MainActivity : Activity() {
         val timeline = deviceTimeline(profileJson, id)
 
         val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
-        view.addView(detailHeader(name, ip, kind, result.status))
+        lateinit var dialog: AlertDialog
+        var activeProfile = profileJson
+        var watched = Watchlist.isWatched(device)
+        val (header, star) = detailHeader(name, ip, kind, result.status, watched)
+        view.addView(header)
+        star.setOnClickListener {
+            val next = !watched
+            val updated = Watchlist.setWatched(activeProfile, id, next)
+            if (persist(updated)) {
+                activeProfile = updated
+                watched = next
+                applyWatchStar(star, name, watched)
+                val message = if (watched) "Watching $name" else "Removed $name from watchlist"
+                notice(message)
+                announce(message)
+                render()
+            }
+        }
 
         val types = row.optJSONArray("types")
             ?.let { array -> (0 until array.length()).map { array.optString(it) } }
@@ -1908,8 +2862,52 @@ class MainActivity : Activity() {
             }
         }
 
+        val inspection = PortInspector.parse(device)
+        val inspectorCard = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+        }
+        view.addView(inspectorCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val inspectorTitle = TextView(this).apply {
+            text = "Port inspector"
+            textSize = 15f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        inspectorCard.addView(inspectorTitle)
+        listOf(
+            "On-demand only — routine scans never probe ports.",
+            "Checks ${PortInspector.PORTS.size} common ports on this device only. " +
+                "Nothing is changed on your network. Inspection is local and read-only."
+        ).forEach { line ->
+            inspectorCard.addView(TextView(this).apply {
+                text = line
+                textSize = 13f
+                setTextColor(muted)
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setPadding(0, dp(2), 0, dp(2))
+            })
+        }
+        if (inspection == null) {
+            detailRow(inspectorCard, "Last inspected", "Not inspected yet.")
+        } else {
+            detailRow(inspectorCard, "Last inspected", stamp(inspection.at))
+            detailRow(inspectorCard, "Open ports", PortInspector.openSummary(inspection.open))
+        }
+        button(
+            inspectorCard,
+            "Inspect open ports",
+            accent = true,
+            description = "Inspect open ports on $name"
+        ) {
+            dialog.dismiss()
+            startPortInspection(activeProfile, id, name, ip)
+        }
+
         val historyButton = button(view, "View history") {
-            showHistory(profileJson, id, name)
+            showHistory(activeProfile, id, name)
         }
         historyButton.contentDescription = "View presence history for $name"
 
@@ -1976,10 +2974,9 @@ class MainActivity : Activity() {
 
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
-        lateinit var dialog: AlertDialog
         dialogButton(actions, "Edit", accent = true) {
             dialog.dismiss()
-            editDevice(profileJson, id)
+            editDevice(activeProfile, id)
         }
         dialogButton(actions, "Close", accent = false) { dialog.dismiss() }
 
@@ -2189,7 +3186,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun detailHeader(name: String, ip: String, kind: String, status: String): LinearLayout {
+    private fun detailHeader(
+        name: String,
+        ip: String,
+        kind: String,
+        status: String,
+        watched: Boolean
+    ): Pair<LinearLayout, TextView> {
         val (badgeColor, badgeText) = statusPalette(status)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2198,9 +3201,10 @@ class MainActivity : Activity() {
         header.addView(TextView(this).apply {
             text = icons[kind] ?: "◇"
             textSize = 26f
-            setTextColor(ink)
+            setTextColor(onAccent)
             gravity = Gravity.CENTER
             background = panel(lime, 18)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, LinearLayout.LayoutParams(dp(56), dp(56)))
 
         val titles = column().apply { setPadding(dp(14), 0, dp(8), 0) }
@@ -2219,8 +3223,32 @@ class MainActivity : Activity() {
             setPadding(0, dp(3), 0, 0)
         })
         header.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
+        val star = TextView(this).apply {
+            textSize = 24f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
+            isClickable = true
+            isFocusable = true
+        }
+        applyWatchStar(star, name, watched)
+        header.addView(star, LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(4) })
         header.addView(badge(status, badgeColor, badgeText))
-        return header
+        return header to star
+    }
+
+    private fun applyWatchStar(star: TextView, name: String, watched: Boolean) {
+        star.text = if (watched) "★" else "☆"
+        star.setTextColor(if (watched) warning else muted)
+        star.isSelected = watched
+        star.background = RippleDrawable(
+            rippleColor,
+            panel(if (watched) returnedBadge else cardTint, 24),
+            null
+        )
+        star.contentDescription = "Watch $name, " +
+            (if (watched) "watched" else "not watched") + ". Double tap to toggle."
     }
 
     private fun editDevice(profileJson: JSONObject, id: String) {
@@ -2228,18 +3256,7 @@ class MainActivity : Activity() {
         val device = updated.getJSONObject("devices").getJSONObject(id)
 
         val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
-        view.addView(TextView(this).apply {
-            text = "Edit device"
-            textSize = 22f
-            setTextColor(ink)
-            setTypeface(null, Typeface.BOLD)
-        })
-        view.addView(TextView(this).apply {
-            text = "Changes are stored on this phone."
-            textSize = 13f
-            setTextColor(muted)
-            setPadding(0, dp(3), 0, 0)
-        })
+        dialogHeader(view, "Edit device", "Changes are stored on this phone.")
 
         fun caption(value: String) {
             view.addView(TextView(this).apply {
@@ -2251,23 +3268,55 @@ class MainActivity : Activity() {
             })
         }
 
+        fun styleField(field: EditText, description: String) {
+            field.setTextColor(ink)
+            field.setHintTextColor(muted)
+            field.setTextSize(15f)
+            field.setPadding(dp(14), dp(12), dp(14), dp(12))
+            field.minimumHeight = dp(48)
+            field.background = pill(surface)
+            field.contentDescription = description
+        }
+
         caption("Custom name")
         val name = EditText(this).apply {
             hint = "For example, Living room TV"
             setSingleLine()
             setText(device.optString("label"))
-            setTextSize(15f)
         }
+        styleField(name, "Custom device name")
         view.addView(name, LinearLayout.LayoutParams(-1, -2))
 
         caption("Icon")
         val options = listOf("Automatic") + icons.keys
         val type = Spinner(this).apply {
-            adapter = ArrayAdapter(
+            contentDescription = "Device icon"
+            minimumHeight = dp(48)
+            adapter = object : ArrayAdapter<String>(
                 this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
+                android.R.layout.simple_spinner_item,
                 options
-            )
+            ) {
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    val text = super.getView(position, convertView, parent) as TextView
+                    text.setTextColor(ink)
+                    text.textSize = 15f
+                    text.setPadding(dp(8), dp(10), dp(8), dp(10))
+                    text.minimumHeight = dp(48)
+                    text.gravity = Gravity.CENTER_VERTICAL
+                    return text
+                }
+
+                override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    val text = super.getDropDownView(position, convertView, parent) as TextView
+                    text.setTextColor(ink)
+                    text.textSize = 15f
+                    text.setBackgroundColor(surface)
+                    text.setPadding(dp(12), dp(12), dp(12), dp(12))
+                    text.minimumHeight = dp(48)
+                    return text
+                }
+            }
             setSelection(options.indexOf(device.optString("icon")).coerceAtLeast(0))
         }
         view.addView(type, LinearLayout.LayoutParams(-1, -2))
@@ -2276,20 +3325,68 @@ class MainActivity : Activity() {
         val note = EditText(this).apply {
             hint = "Optional notes"
             setText(device.optString("note"))
-            setTextSize(15f)
             setSingleLine(false)
             minLines = 2
         }
+        styleField(note, "Device notes")
         view.addView(note, LinearLayout.LayoutParams(-1, -2))
 
         caption("MAC address")
         val mac = EditText(this).apply {
             hint = "AA:BB:CC:DD:EE:FF"
             setText(device.optString("mac"))
-            setTextSize(15f)
             setSingleLine()
         }
+        styleField(mac, "Device MAC address")
         view.addView(mac, LinearLayout.LayoutParams(-1, -2))
+
+        caption("Watchlist")
+        var watched = Watchlist.isWatched(device)
+        val watchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = RippleDrawable(
+                rippleColor,
+                pill(surface),
+                null
+            )
+            isClickable = true
+            isFocusable = true
+        }
+        val watchStar = TextView(this).apply {
+            textSize = 22f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val watchText = TextView(this).apply {
+            textSize = 15f
+            setTextColor(ink)
+            setPadding(dp(8), 0, 0, 0)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        watchRow.addView(watchStar, LinearLayout.LayoutParams(dp(36), dp(36)))
+        watchRow.addView(watchText, LinearLayout.LayoutParams(0, -2, 1f))
+        view.addView(watchRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+
+        fun refreshWatchRow() {
+            watchStar.text = if (watched) "★" else "☆"
+            watchStar.setTextColor(if (watched) warning else muted)
+            watchText.text = if (watched) "Watched" else "Not watched"
+            watchRow.isSelected = watched
+            watchRow.contentDescription = "Watch this device, " +
+                (if (watched) "watched" else "not watched") + ". Double tap to toggle."
+        }
+        watchRow.setOnClickListener {
+            watched = !watched
+            refreshWatchRow()
+            watchRow.announceForAccessibility(
+                if (watched) "Watching this device." else "Removed from watchlist."
+            )
+        }
+        refreshWatchRow()
 
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
@@ -2314,42 +3411,49 @@ class MainActivity : Activity() {
                 val vendor = Vendor.vendorOf(normalized)
                 if (vendor != null) device.put("vendor", vendor) else device.remove("vendor")
             }
-            if (persist(updated)) {
+            val saved = Watchlist.setWatched(updated, id, watched)
+            if (persist(saved)) {
                 dialog.dismiss()
                 render()
             }
         }
 
-        dialog = AlertDialog.Builder(this).setView(view).create()
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
         styleDialog(dialog)
     }
 
     private fun wifiScreen() {
-        val rows = listOf(
-            "Network" to radio.name,
-            "Status" to radio.status,
-            "Band" to radio.band,
-            "Signal" to radio.signal?.let { "$it dBm" },
-            "Frequency" to radio.frequency?.let { "$it MHz" },
-            "Link speed" to radio.speed?.let { "$it Mbps" },
-            "This phone" to radio.ip,
-            "Gateway" to radio.gateway,
-            "DNS" to radio.dns
-        )
-        val card = column().apply {
-            background = panel(Color.WHITE, 16)
-            setPadding(dp(16), dp(6), dp(16), dp(8))
-        }
-        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-        rows.forEach { (title, value) ->
-            label(card, title, 13, green, bold = true)
-            label(card, value.orEmpty().ifEmpty { "Unavailable" }, 17)
+        val disconnected = EmptyStates.wifi(radio.network != null)
+        if (disconnected != null) {
+            emptyState(disconnected)
+        } else {
+            networkHealthCard()
+            val rows = listOf(
+                "Status" to radio.status,
+                "Frequency" to radio.frequency?.let { "$it MHz" },
+                "Link speed" to radio.speed?.let { "$it Mbps" },
+                "This phone" to radio.ip
+            )
+            val card = column().apply {
+                background = panel(surface, 16)
+                setPadding(dp(16), dp(6), dp(16), dp(8))
+            }
+            content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+            rows.forEach { (title, value) ->
+                label(card, title, 13, green, bold = true)
+                label(card, value.orEmpty().ifEmpty { "Unavailable" }, 17)
+            }
         }
 
         if (radio.name.isEmpty() &&
             checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
         ) {
-            button(content, "Allow Wi-Fi name access") {
+            button(
+                content,
+                "Allow Wi-Fi name access",
+                description = "Allow Wi-Fi name access to show the network name"
+            ) {
                 requestPermissions(
                     arrayOf(
                         Manifest.permission.ACCESS_COARSE_LOCATION,
@@ -2360,6 +3464,225 @@ class MainActivity : Activity() {
             }
         }
         button(content, "Open Wi-Fi settings") { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+        button(
+            content,
+            BuildInfo.ENTRY_TITLE,
+            accent = false,
+            description = BuildInfo.entryDescription(installedApk().versionName)
+        ) { showAboutBuild() }
+    }
+
+    // ----------------------------------------------------- duplicate review
+
+    private fun duplicateReviewCard(profileJson: JSONObject, scanIndex: Int) {
+        val hints = Duplicates.hints(profileJson, scanIndex)
+        if (hints.isEmpty()) return
+        val card = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val heading = label(card, "Possibly the same device", 15, ink, bold = true)
+        heading.isAccessibilityHeading = true
+        val trust = label(
+            card,
+            "Merging is always manual — LANblik never merges automatically.",
+            12,
+            muted
+        )
+        trust.setLineSpacing(dp(2).toFloat(), 1f)
+
+        for (hint in hints) {
+            val newName = Duplicates.deviceName(profileJson, hint.newId, scanIndex)
+            val existingName = Duplicates.deviceName(profileJson, hint.existingId, scanIndex)
+            val sentence = "\u201C$newName (New)\u201D looks like \u201C$existingName (Not seen)\u201D — " +
+                Duplicates.describe(hint.reason) +
+                ". Merge keeps labels, notes and history."
+            val text = label(card, sentence, 13, ink)
+            text.setLineSpacing(dp(2).toFloat(), 1f)
+            text.contentDescription = sentence
+            val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            card.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+            dialogButton(
+                actions,
+                "Merge",
+                accent = true,
+                description = "Merge $newName into $existingName"
+            ) { confirmMergeDuplicate(profileJson, hint) }
+            dialogButton(
+                actions,
+                "Not the same device",
+                accent = false,
+                description = "Not the same device: $newName and $existingName"
+            ) {
+                val updated = Duplicates.dismiss(profileJson, hint.newId, hint.existingId)
+                if (persist(updated)) {
+                    val message = "Recorded as different devices."
+                    notice(message)
+                    announce(message)
+                    render()
+                }
+            }
+        }
+    }
+
+    private fun confirmMergeDuplicate(profileJson: JSONObject, hint: DuplicateHint) {
+        val plan = Duplicates.merge(profileJson, hint.newId, hint.existingId)
+        if (!plan.changed) {
+            val message = plan.error ?: "Already merged."
+            notice(message)
+            announce(message)
+            render()
+            return
+        }
+        val survivorName = Duplicates.deviceName(profileJson, plan.survivorId)
+        val absorbedName = Duplicates.deviceName(profileJson, plan.absorbedId)
+        messageDialog(
+            title = "Merge $absorbedName into $survivorName?",
+            message = "Labels, notes and history are kept. This can't be undone.",
+            positiveLabel = "Merge",
+            negativeLabel = "Cancel",
+            onPositive = {
+                val result = Duplicates.merge(profileJson, hint.newId, hint.existingId)
+                if (!result.changed) {
+                    val message = result.error ?: "Already merged."
+                    notice(message)
+                    announce(message)
+                    render()
+                } else if (persist(result.profile)) {
+                    val keptName = Duplicates.deviceName(result.profile, result.survivorId)
+                    val message = "Merged — history kept on $keptName."
+                    notice(message)
+                    announce(message)
+                    render()
+                }
+            }
+        )
+    }
+
+    // --------------------------------------------------------- about build
+
+    private data class InstalledApk(
+        val versionName: String,
+        val versionCode: Long?,
+        val signingSha256: String
+    )
+
+    private fun installedApk(): InstalledApk {
+        return try {
+            val flags = PackageManager.PackageInfoFlags.of(
+                PackageManager.GET_SIGNING_CERTIFICATES.toLong()
+            )
+            val info = packageManager.getPackageInfo(packageName, flags)
+            val signingInfo = info.signingInfo
+            val signers = signingInfo?.apkContentsSigners ?: signingInfo?.signingCertificateHistory
+            val certificate = signers?.firstOrNull()?.toByteArray()
+            InstalledApk(
+                versionName = info.versionName.orEmpty(),
+                versionCode = info.longVersionCode,
+                signingSha256 = certificate?.let { BuildInfo.certificateFingerprint(it) }.orEmpty()
+            )
+        } catch (e: Exception) {
+            InstalledApk("", null, "")
+        }
+    }
+
+    private fun showAboutBuild() {
+        val apk = installedApk()
+        val info = BuildInfo.about(
+            versionName = apk.versionName,
+            versionCode = apk.versionCode,
+            commit = BuildConfig.BUILD_COMMIT,
+            timestamp = BuildConfig.BUILD_TIMESTAMP,
+            installedSignature = apk.signingSha256,
+            expectedSignature = BuildConfig.EXPECTED_SIGNING_SHA256
+        )
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        dialogHeader(view, BuildInfo.ENTRY_TITLE, "Version and update identity on this device.")
+
+        val (badgeColor, badgeTextColor) = when (info.status) {
+            SigningStatus.VERIFIED -> seenBadge to seenText
+            SigningStatus.MISMATCH -> returnedBadge to returnedText
+            else -> absentBadge to absentText
+        }
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+        }
+        val statusBadge = badge(info.status.label, badgeColor, badgeTextColor)
+        statusBadge.contentDescription = "Signing identity check, ${info.status.label}"
+        statusRow.addView(statusBadge)
+        val statusLine = TextView(this).apply {
+            text = BuildInfo.statusDescription(info.status)
+            textSize = 13f
+            setTextColor(ink)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(dp(10), 0, 0, 0)
+        }
+        statusRow.addView(statusLine, LinearLayout.LayoutParams(0, -2, 1f))
+        view.addView(statusRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+
+        val card = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+        }
+        view.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        detailRow(card, "Version name", info.versionName)
+        detailRow(card, "Version code", info.versionCode)
+        detailRow(card, "Build commit", info.commit)
+        detailRow(card, "Build timestamp", info.timestamp)
+
+        val installedView = detailRow(card, "Installed SHA-256", info.installedSignature)
+        styleFingerprintValue(installedView)
+        if (info.status != SigningStatus.UNAVAILABLE) {
+            installedView.isClickable = true
+            installedView.isFocusable = true
+            installedView.minimumHeight = dp(48)
+            installedView.gravity = Gravity.CENTER_VERTICAL
+            installedView.contentDescription =
+                "Installed signing certificate SHA-256, ${info.installedSignature}. Double tap to copy."
+            installedView.setOnClickListener {
+                copyText(
+                    "Signing certificate SHA-256",
+                    info.installedSignature,
+                    "Fingerprint copied."
+                )
+            }
+        }
+        val expectedView = detailRow(card, "Expected SHA-256", info.expectedSignature)
+        styleFingerprintValue(expectedView)
+
+        val explanation = TextView(this).apply {
+            text = BuildInfo.UPDATE_IDENTITY_EXPLANATION
+            textSize = 13f
+            setTextColor(ink)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(12), 0, 0)
+        }
+        view.addView(explanation)
+        val caveat = TextView(this).apply {
+            text = BuildInfo.SIGNING_CAVEAT
+            textSize = 13f
+            setTextColor(muted)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(8), 0, 0)
+        }
+        view.addView(caveat)
+
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        dialogButton(actions, "Close", accent = true) { dialog.dismiss() }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
+    }
+
+    private fun styleFingerprintValue(value: TextView) {
+        value.typeface = Typeface.MONOSPACE
+        value.textSize = 13f
+        value.setLineSpacing(dp(1).toFloat(), 1f)
     }
 
     // ------------------------------------------------------------ navigation
@@ -2368,6 +3691,7 @@ class MainActivity : Activity() {
         tab = newTab
         index = 0
         base = 1
+        baseManual = false
         filter = "All"
         query = ""
         render()
@@ -2382,20 +3706,24 @@ class MainActivity : Activity() {
             isClickable = true
             isFocusable = true
             background = RippleDrawable(
-                ColorStateList.valueOf(if (active) Color.argb(30, 16, 36, 46) else Color.argb(40, 255, 255, 255)),
+                if (active) rippleOnAccent else chromeInactiveRipple,
                 panel(if (active) lime else Color.TRANSPARENT, 18),
                 null
             )
+            minimumHeight = dp(56)
+            isSelected = active
+            contentDescription = if (active) "$title tab, selected" else "$title tab"
             setOnClickListener { if (!active) go(position) }
         }
 
-        val foreground = if (active) ink else navIdle
+        val foreground = if (active) onAccent else navIdle
         val icon = TextView(this).apply {
             text = glyph
             textSize = 19f
             setTextColor(foreground)
             gravity = Gravity.CENTER
             includeFontPadding = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         val caption = TextView(this).apply {
             text = title
@@ -2405,6 +3733,7 @@ class MainActivity : Activity() {
             includeFontPadding = false
             setPadding(0, dp(3), 0, 0)
             if (active) setTypeface(null, Typeface.BOLD)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         item.addView(icon, LinearLayout.LayoutParams(-1, -2))
         item.addView(caption, LinearLayout.LayoutParams(-1, -2))
@@ -2427,7 +3756,7 @@ class MainActivity : Activity() {
     private fun pill(color: Int) = GradientDrawable().apply {
         cornerRadius = dp(14).toFloat()
         setColor(color)
-        if (color == Color.WHITE) setStroke(dp(1), outline)
+        if (color == palette.surface) setStroke(dp(1), outline)
     }
 
     private fun label(
@@ -2459,19 +3788,21 @@ class MainActivity : Activity() {
         val view = TextView(this).apply {
             text = title
             textSize = 15f
-            setTextColor(ink)
+            setTextColor(if (accent) onAccent else ink)
             setPadding(dp(16), dp(12), dp(16), dp(12))
             gravity = Gravity.CENTER_VERTICAL
             setLineSpacing(dp(3).toFloat(), 1f)
             isEnabled = enabled
             isClickable = enabled
             isFocusable = true
+            isSelected = accent && enabled
             alpha = if (enabled) 1f else 0.45f
             minimumHeight = dp(48)
+            minimumWidth = dp(48)
             contentDescription = description ?: title
             background = RippleDrawable(
-                ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
-                pill(if (accent) lime else Color.WHITE),
+                if (accent) rippleOnAccent else rippleColor,
+                pill(if (accent) lime else surface),
                 null
             )
             if (enabled) setOnClickListener { action() }
@@ -2481,14 +3812,14 @@ class MainActivity : Activity() {
     }
 
     private fun statusPalette(status: String): Pair<Int, Int> = when (status) {
-        "New" -> lime to ink
+        "New" -> lime to onAccent
         "Returned" -> returnedBadge to returnedText
         "Not seen" -> absentBadge to absentText
-        else -> seenBadge to green
+        else -> seenBadge to seenText
     }
 
     private fun evidencePalette(evidence: String): Pair<Int, Int> = when (evidence) {
-        Evidence.CONFIRMED -> seenBadge to green
+        Evidence.CONFIRMED -> seenBadge to seenText
         Evidence.UNCONFIRMED -> returnedBadge to returnedText
         else -> absentBadge to absentText
     }
@@ -2507,9 +3838,10 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(10))
+            minimumHeight = dp(56)
             background = RippleDrawable(
-                ColorStateList.valueOf(Color.argb(24, 16, 36, 46)),
-                pill(Color.WHITE),
+                rippleColor,
+                pill(surface),
                 null
             )
             isClickable = true
@@ -2520,9 +3852,10 @@ class MainActivity : Activity() {
         row.addView(TextView(this).apply {
             text = glyph
             textSize = 22f
-            setTextColor(ink)
+            setTextColor(onAccent)
             gravity = Gravity.CENTER
             background = panel(lime, 14)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, LinearLayout.LayoutParams(dp(44), dp(44)))
 
         val titles = column().apply { setPadding(dp(12), 0, dp(8), 0) }
@@ -2575,20 +3908,23 @@ class MainActivity : Activity() {
         val view = TextView(this).apply {
             text = title
             textSize = 15f
-            setTextColor(ink)
+            setTextColor(if (accent) onAccent else ink)
             gravity = Gravity.CENTER
             setPadding(dp(16), dp(12), dp(16), dp(12))
             background = RippleDrawable(
-                ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
-                pill(if (accent) lime else Color.WHITE),
+                if (accent) rippleOnAccent else rippleColor,
+                pill(if (accent) lime else surface),
                 null
             )
             isEnabled = enabled
             isClickable = enabled
             isFocusable = true
+            isSelected = accent && enabled
             alpha = if (enabled) 1f else 0.45f
             minimumHeight = dp(48)
+            minimumWidth = dp(48)
             contentDescription = description ?: title
+            setLineSpacing(dp(2).toFloat(), 1f)
             if (enabled) setOnClickListener { action() }
         }
         parent.addView(view, LinearLayout.LayoutParams(0, -2, 1f).apply {
@@ -2600,7 +3936,7 @@ class MainActivity : Activity() {
     private fun styleDialog(dialog: AlertDialog) {
         dialog.setOnShowListener {
             dialog.window?.let { window ->
-                window.setBackgroundDrawable(panel(Color.WHITE, 24))
+                window.setBackgroundDrawable(panel(surface, 24))
                 val width = minOf(resources.displayMetrics.widthPixels - dp(32), dp(460))
                     .coerceAtLeast(dp(280))
                 window.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -2608,6 +3944,63 @@ class MainActivity : Activity() {
             }
         }
         dialog.show()
+    }
+
+    private fun dialogHeader(view: LinearLayout, title: String, subtitle: String? = null): TextView {
+        val heading = TextView(this).apply {
+            text = title
+            textSize = 22f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        view.addView(heading)
+        if (subtitle != null) {
+            view.addView(TextView(this).apply {
+                text = subtitle
+                textSize = 13f
+                setTextColor(muted)
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setPadding(0, dp(6), 0, 0)
+            })
+        }
+        return heading
+    }
+
+    private fun messageDialog(
+        title: String,
+        message: String,
+        positiveLabel: String = "Close",
+        negativeLabel: String? = null,
+        onPositive: (() -> Unit)? = null,
+        onNegative: (() -> Unit)? = null
+    ) {
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        dialogHeader(view, title)
+        view.addView(TextView(this).apply {
+            text = message
+            textSize = 14f
+            setTextColor(ink)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(10), 0, 0)
+        })
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        if (negativeLabel != null) {
+            dialogButton(actions, negativeLabel, accent = false) {
+                dialog.dismiss()
+                onNegative?.invoke()
+            }
+        }
+        dialogButton(actions, positiveLabel, accent = true) {
+            dialog.dismiss()
+            onPositive?.invoke()
+        }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
     }
 
     private fun detailRow(parent: LinearLayout, key: String, value: String): TextView {
@@ -2620,12 +4013,14 @@ class MainActivity : Activity() {
             textSize = 12f
             setTextColor(green)
             setTypeface(null, Typeface.BOLD)
+            setLineSpacing(dp(2).toFloat(), 1f)
         }, LinearLayout.LayoutParams(dp(108), -2))
         val valueView = TextView(this).apply {
             text = value
             textSize = 14f
             setTextColor(ink)
             setLineSpacing(dp(2).toFloat(), 1f)
+            minimumHeight = dp(24)
         }
         row.addView(valueView, LinearLayout.LayoutParams(0, -2, 1f))
         parent.addView(row)
