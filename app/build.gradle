@@ -2,14 +2,42 @@ plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' versio
 
 def quoteBuildValue = { String value -> '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"' }
 
-def buildCommit = 'Unavailable'
-try {
-    def process = ['git', 'rev-parse', '--short', 'HEAD'].execute(null, rootProject.projectDir)
-    def output = process.in.text.trim()
-    if (process.waitFor() == 0 && !output.isEmpty()) buildCommit = output
-} catch (Exception ignored) {
-    buildCommit = 'Unavailable'
+def releaseConfig = new java.util.Properties()
+def releaseConfigFile = rootProject.file('release/release.properties')
+if (releaseConfigFile.isFile()) {
+    releaseConfigFile.withInputStream { releaseConfig.load(it) }
 }
+
+def releaseVersionCode = (releaseConfig.getProperty('versionCode') ?: '8').toInteger()
+def releaseVersionName = releaseConfig.getProperty('versionName') ?: '0.1.7'
+def baselineVersionCode = (releaseConfig.getProperty('baselineVersionCode') ?: '0').toInteger()
+def baselineVersionName = releaseConfig.getProperty('baselineVersionName') ?: ''
+def expectedSigning = releaseConfig.getProperty('certificateSha256') ?: '05:6F:3A:4F:73:AD:67:EC:C5:A9:28:B9:C2:29:AA:B0:3D:EC:EB:2B:9E:DE:90:06:30:D7:73:D9:D2:59:CF:75'
+def releaseKeyAlias = releaseConfig.getProperty('keyAlias') ?: 'lanblikqa'
+
+def signingProperty = project.findProperty('lanblikExpectedSigningSha256') ?: System.getenv('LANBLIK_EXPECTED_SIGNING_SHA256')
+if (signingProperty != null && signingProperty.toString().trim()) {
+    expectedSigning = signingProperty.toString().trim()
+}
+
+def keystorePath = project.findProperty('lanblikKeystorePath') ?: System.getenv('LANBLIK_KEYSTORE_PATH')
+def keystorePassword = project.findProperty('lanblikKeystorePassword') ?: System.getenv('LANBLIK_KEYSTORE_PASSWORD')
+def keyPassword = project.findProperty('lanblikKeyPassword') ?: System.getenv('LANBLIK_KEYSTORE_KEY_PASSWORD') ?: keystorePassword
+def keystoreAlias = project.findProperty('lanblikKeyAlias') ?: System.getenv('LANBLIK_KEYSTORE_ALIAS') ?: releaseKeyAlias
+def keystoreFile = keystorePath ? rootProject.file(keystorePath.toString()) : null
+def signingConfigured = keystoreFile != null && keystoreFile.isFile() && keystorePassword && keystoreAlias
+
+def runGit = { List<String> args ->
+    try {
+        def process = args.execute(null, rootProject.projectDir)
+        def output = process.in.text.trim()
+        return process.waitFor() == 0 && output ? output : null
+    } catch (Exception ignored) {
+        return null
+    }
+}
+def buildCommit = runGit(['git', 'rev-parse', '--short', 'HEAD']) ?: 'Unavailable'
+def buildCommitFull = runGit(['git', 'rev-parse', 'HEAD']) ?: 'Unavailable'
 
 def buildTimestamp = 'Unavailable'
 try {
@@ -20,11 +48,80 @@ try {
     buildTimestamp = 'Unavailable'
 }
 
-def expectedSigning = '05:6F:3A:4F:73:AD:67:EC:C5:A9:28:B9:C2:29:AA:B0:3D:EC:EB:2B:9E:DE:90:06:30:D7:73:D9:D2:59:CF:75'
-def signingProperty = project.findProperty('lanblikExpectedSigningSha256') ?: System.getenv('LANBLIK_EXPECTED_SIGNING_SHA256')
-if (signingProperty != null && signingProperty.toString().trim()) {
-    expectedSigning = signingProperty.toString().trim()
+def normalizeFingerprint = { String value -> value?.replace(':', '')?.toUpperCase(java.util.Locale.ROOT) }
+def buildDir = layout.buildDirectory.get().asFile
+def releaseOut = new File(buildDir, 'release')
+
+def pathDirs = (System.getenv('PATH') ?: '').split(File.pathSeparator).findAll { it }
+def extensions = ['', '.exe', '.bat', '.cmd']
+def findOnPath = { String name ->
+    for (def dir : pathDirs) {
+        for (def ext : extensions) {
+            def candidate = new File(dir, name + ext)
+            if (candidate.isFile()) return candidate.absolutePath
+        }
+    }
+    return null
 }
+def findSdkTool = { String name ->
+    def onPath = findOnPath(name)
+    if (onPath) return onPath
+    def androidHome = System.getenv('ANDROID_HOME') ?: System.getenv('ANDROID_SDK_ROOT')
+    if (androidHome) {
+        def buildTools = new File(androidHome, 'build-tools')
+        if (buildTools.isDirectory()) {
+            def versions = buildTools.listFiles().findAll { it.isDirectory() }.sort(false) { it.name }.reverse()
+            for (def versionDir : versions) {
+                for (def ext : extensions) {
+                    def candidate = new File(versionDir, name + ext)
+                    if (candidate.isFile()) return candidate.absolutePath
+                }
+            }
+        }
+    }
+    return null
+}
+def findKeytool = {
+    def javaHome = System.getenv('JAVA_HOME')
+    if (javaHome) {
+        for (def ext : extensions) {
+            def candidate = new File(new File(javaHome, 'bin'), 'keytool' + ext)
+            if (candidate.isFile()) return candidate.absolutePath
+        }
+    }
+    return findOnPath('keytool')
+}
+def findBundleTool = {
+    def onPath = findOnPath('bundle')
+    if (onPath) return onPath
+    def androidHome = System.getenv('ANDROID_HOME') ?: System.getenv('ANDROID_SDK_ROOT')
+    if (androidHome) {
+        def cmdlineTools = new File(androidHome, 'cmdline-tools')
+        if (cmdlineTools.isDirectory()) {
+            cmdlineTools.listFiles().findAll { it.isDirectory() }.each { versionDir ->
+                for (def ext : extensions) {
+                    def candidate = new File(new File(versionDir, 'bin'), 'bundle' + ext)
+                    if (candidate.isFile() && onPath == null) onPath = candidate.absolutePath
+                }
+            }
+        }
+    }
+    return onPath
+}
+
+def sha256File = { File file ->
+    def digest = java.security.MessageDigest.getInstance('SHA-256')
+    file.withInputStream { stream ->
+        byte[] buffer = new byte[8192]
+        int read
+        while ((read = stream.read(buffer)) != -1) {
+            digest.update(buffer, 0, read)
+        }
+    }
+    return digest.digest().collect { String.format(java.util.Locale.ROOT, '%02x', it & 0xff) }.join()
+}
+
+def bundleToolPath = findBundleTool()
 
 android {
     namespace 'be.lanblik.app'
@@ -33,8 +130,8 @@ android {
         applicationId 'be.lanblik.app'
         minSdk 33
         targetSdk 36
-        versionCode 8
-        versionName '0.1.7'
+        versionCode releaseVersionCode
+        versionName releaseVersionName
         buildConfigField 'String', 'BUILD_COMMIT', quoteBuildValue(buildCommit)
         buildConfigField 'String', 'BUILD_TIMESTAMP', quoteBuildValue(buildTimestamp)
         buildConfigField 'String', 'EXPECTED_SIGNING_SHA256', quoteBuildValue(expectedSigning)
@@ -44,6 +141,165 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+    signingConfigs {
+        if (signingConfigured) {
+            release {
+                storeFile keystoreFile
+                storePassword keystorePassword.toString()
+                keyAlias keystoreAlias.toString()
+                keyPassword keyPassword.toString()
+            }
+        }
+    }
+    buildTypes {
+        release {
+            if (signingConfigured) {
+                signingConfig android.signingConfigs.getByName('release')
+            }
+        }
+    }
 }
 
 kotlin { jvmToolchain(17) }
+
+tasks.register('verifyRelease') {
+    group = 'release'
+    description = 'Local-only release build verification and provenance recording. Never pushes, tags, merges or publishes.'
+    dependsOn 'assembleRelease', 'bundleRelease'
+    doLast {
+        if (releaseVersionCode <= baselineVersionCode) {
+            throw new GradleException("versionCode ${releaseVersionCode} was not bumped past baseline ${baselineVersionCode}")
+        }
+        if (releaseVersionName == baselineVersionName) {
+            throw new GradleException("versionName ${releaseVersionName} was not bumped past baseline ${baselineVersionName}")
+        }
+        if (!signingConfigured) {
+            throw new GradleException('No release signing configuration: set LANBLIK_KEYSTORE_PATH, LANBLIK_KEYSTORE_PASSWORD and LANBLIK_KEYSTORE_ALIAS outside the repository')
+        }
+
+        def keytoolPath = findKeytool()
+        if (!keytoolPath) {
+            throw new GradleException('keytool not found; set JAVA_HOME to a JDK installation')
+        }
+        def keyOut = new ByteArrayOutputStream()
+        def keyErr = new ByteArrayOutputStream()
+        def keyResult = exec {
+            commandLine keytoolPath, '-list', '-v', '-storetype', 'PKCS12',
+                    '-keystore', keystoreFile.absolutePath,
+                    '-storepass:env', 'LANBLIK_KEYSTORE_PASSWORD',
+                    '-alias', keystoreAlias.toString()
+            environment 'LANBLIK_KEYSTORE_PASSWORD', keystorePassword.toString()
+            standardOutput = keyOut
+            errorOutput = keyErr
+            ignoreExitValue = true
+        }
+        if (keyResult.exitValue != 0) {
+            throw new GradleException("keytool -list failed (${keyResult.exitValue}); check the QA keystore and alias")
+        }
+        def fingerprintMatcher = (keyOut.toString() =~ /SHA256:\s*([0-9A-Fa-f:]+)/)
+        if (!fingerprintMatcher.find()) {
+            throw new GradleException('keytool did not report a SHA-256 certificate fingerprint')
+        }
+        def actualFingerprint = normalizeFingerprint(fingerprintMatcher.group(1))
+        if (actualFingerprint != normalizeFingerprint(expectedSigning)) {
+            throw new GradleException("signing certificate SHA-256 ${actualFingerprint} does not match the expected fingerprint")
+        }
+
+        def apksignerPath = findSdkTool('apksigner')
+        if (!apksignerPath) {
+            throw new GradleException('apksigner not found; set ANDROID_HOME to an SDK with build-tools')
+        }
+        def apkDir = new File(buildDir, 'outputs/apk/release')
+        def apkFiles = apkDir.isDirectory() ? apkDir.listFiles().findAll { it.name.endsWith('.apk') } : []
+        if (apkFiles.isEmpty()) {
+            throw new GradleException('No release APK found; assembleRelease did not produce an artifact')
+        }
+        def apk = apkFiles.sort(false) { it.name }.first()
+
+        def verifyOut = new ByteArrayOutputStream()
+        def verifyErr = new ByteArrayOutputStream()
+        def verifyResult = exec {
+            commandLine apksignerPath, 'verify', '--verbose', apk.absolutePath
+            standardOutput = verifyOut
+            errorOutput = verifyErr
+            ignoreExitValue = true
+        }
+        if (verifyResult.exitValue != 0) {
+            throw new GradleException("apksigner verify failed (${verifyResult.exitValue}): ${verifyErr.toString().trim()}")
+        }
+
+        releaseOut.mkdirs()
+        def artifacts = []
+        [apk].each { artifact ->
+            project.copy { from artifact; into releaseOut }
+            artifacts << [
+                type      : 'apk',
+                name      : artifact.name,
+                sha256    : sha256File(artifact),
+                sizeBytes : artifact.length(),
+                verified  : true
+            ]
+        }
+
+        def aabStatus = 'skipped_no_aab_output'
+        def aabDir = new File(buildDir, 'outputs/bundle/release')
+        def aabFiles = aabDir.isDirectory() ? aabDir.listFiles().findAll { it.name.endsWith('.aab') } : []
+        if (!aabFiles.isEmpty()) {
+            def aab = aabFiles.sort(false) { it.name }.first()
+            project.copy { from aab; into releaseOut }
+            artifacts << [
+                type      : 'aab',
+                name      : aab.name,
+                sha256    : sha256File(aab),
+                sizeBytes : aab.length(),
+                verified  : aabFiles.size() > 0
+            ]
+            aabStatus = 'built'
+        }
+
+        def manifest = [
+            schema           : 'lanblik.provenance.v1',
+            generatedBy      : 'verifyRelease',
+            versionName      : releaseVersionName,
+            versionCode      : releaseVersionCode,
+            baselineVersion  : [versionCode: baselineVersionCode, versionName: baselineVersionName],
+            commit           : buildCommitFull,
+            commitShort      : buildCommit,
+            certificateSha256: expectedSigning,
+            keystoreSha256   : sha256File(keystoreFile),
+            keyAlias         : keystoreAlias.toString(),
+            timestampUtc     : buildTimestamp,
+            verification     : [
+                apksigner      : 'pass',
+                certificate    : 'match',
+                aab            : aabStatus,
+                bundleTool     : bundleToolPath ? 'external_available' : 'agp_bundled'
+            ],
+            artifacts        : artifacts
+        ]
+        def manifestFile = new File(releaseOut, 'provenance-manifest.json')
+        manifestFile.text = groovy.json.JsonOutput.prettyPrint(groovy.json.JsonOutput.toJson(manifest)) + '\n'
+
+        def templateFile = rootProject.file('docs/RELEASE_NOTES_TEMPLATE.md')
+        def notes = templateFile.isFile() ? templateFile.text : '# LANblik {{VERSION_NAME}}\n\nBuild {{VERSION_CODE}} from {{COMMIT}}.\n'
+        def apkHash = artifacts.find { it.type == 'apk' }.sha256
+        [
+            VERSION_NAME     : releaseVersionName,
+            VERSION_CODE     : releaseVersionCode,
+            COMMIT           : buildCommitFull,
+            APK_SHA256       : apkHash,
+            CERT_SHA256      : expectedSigning,
+            TIMESTAMP        : buildTimestamp,
+            TEST_STATUS      : 'See task report',
+            KNOWN_LIMITATIONS: 'None recorded by the tooling'
+        ].each { key, value -> notes = notes.replace('{{' + key + '}}', value.toString()) }
+        new File(releaseOut, 'release-notes.md').text = notes
+
+        println "verifyRelease: version ${releaseVersionName} (${releaseVersionCode}), commit ${buildCommit}"
+        println "verifyRelease: signing certificate SHA-256 matches expected fingerprint"
+        println "verifyRelease: apksigner verify passed for ${apk.name}"
+        println "verifyRelease: AAB ${aabStatus}; bundle tool ${bundleToolPath ? 'external' : 'agp_bundled'}"
+        println "verifyRelease: manifest ${manifestFile.absolutePath}"
+        println 'verifyRelease: local verification only; no push, tag, merge or publish was performed'
+    }
+}

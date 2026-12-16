@@ -54,6 +54,16 @@ Open the project in Android Studio with JDK 17 or later and platform SDK 36. The
 
 The delivered APK was built with build-sdk.ps1 using the offline SDK tools, Kotlin 2.1.21 bundled with Android Studio, build-tools 36.1.0, JDK 21, and an existing Android debug keystore. The source archive contains no signing keys.
 
+## Release verification
+
+`release/release.properties` is the single source of truth for the version code, version name, baseline version and the public signing-certificate SHA-256 fingerprint. It contains no secrets. The v0.2.0 build gate bumps `versionCode`/`versionName` there; verification refuses to run until they are strictly newer than the baseline.
+
+Run `./gradlew verifyRelease` (or `gradlew.bat verifyRelease`) for the cross-platform Gradle path, or `powershell -File build-sdk.ps1 -VerifyRelease` for the Windows offline SDK path. Both build a release APK, attempt an AAB when the bundle tooling is available, verify the APK with `apksigner verify`, check the signing certificate fingerprint with `keytool`, and write `build/release/provenance-manifest.json` and `build/release/release-notes.md`. AAB generation is recorded as skipped when no bundle output is produced.
+
+Signing inputs are read only from `LANBLIK_KEYSTORE_PATH`, `LANBLIK_KEYSTORE_PASSWORD`, `LANBLIK_KEYSTORE_ALIAS` and optional `LANBLIK_KEYSTORE_KEY_PASSWORD` in the environment (or matching `lanblik*` Gradle properties). The keystore stays outside the repository; no keystore, password or private key is committed or printed. The manifest records the public certificate fingerprint and a hash of the keystore file only.
+
+These tasks are strictly local: they never push, tag, merge, publish or modify `main`. Publishing still requires separate explicit approval.
+
 ## Verification
 
 `tests/InventoryCheck.kt` is a small JVM test suite for the inventory code. It checks:
