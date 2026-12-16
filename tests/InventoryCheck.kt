@@ -384,5 +384,261 @@ fun main() {
             sourcelessDevice.optLong("lastConfirmedAt", -1)
     }
 
-    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence, filter and regression checks.")
+    // --- v0.1.6 identity parsing, UPnP fetch policy and metadata merge ---
+    val txtIdentity = TxtMetadata.parse(mapOf(
+        "model" to "L2350DW".toByteArray(),
+        "md" to "Ignored model".toByteArray(),
+        "manufacturer" to "Brother".toByteArray(),
+        "serialNumber" to "SN-123".toByteArray(),
+        "fw" to "1.2.3".toByteArray(),
+        "srcvers" to "9.9".toByteArray(),
+        "presentationurl" to "http://192.168.1.20:8080/".toByteArray(),
+        "ty" to "Ignored type".toByteArray()
+    ))
+    check(txtIdentity.manufacturer == "Brother")
+    check(txtIdentity.model == "L2350DW")
+    check(txtIdentity.serial == "SN-123")
+    check(txtIdentity.firmware == "1.2.3")
+    check(txtIdentity.presentationUrl == "http://192.168.1.20:8080/")
+    val txtFallback = TxtMetadata.parse(mapOf(
+        "MD" to "CastDevice".toByteArray(),
+        "deviceid" to "AA:BB:CC:DD:EE:FF".toByteArray(),
+        "srcvers" to "1.56".toByteArray(),
+        "ty" to "Printer".toByteArray(),
+        "modelnumber" to "MN-1".toByteArray(),
+        "presentation_url" to byteArrayOf(0xC3.toByte(), 0x28)
+    ))
+    check(txtFallback.model == "CastDevice")
+    check(txtFallback.serial == "AA:BB:CC:DD:EE:FF")
+    check(txtFallback.firmware == "1.56")
+    check(txtFallback.modelNumber == "MN-1")
+    check(txtFallback.presentationUrl.isEmpty())
+    check(TxtMetadata.parse(mapOf("ty" to "Brother Printer".toByteArray())).model == "Brother Printer")
+    val txtSanitized = TxtMetadata.parse(mapOf(
+        "manufacturer" to ("Acme\nCorp" + "x".repeat(500)).toByteArray(),
+        "presentationurl" to "javascript:alert(1)".toByteArray()
+    ))
+    check(txtSanitized.manufacturer.startsWith("Acme Corp"))
+    check(txtSanitized.manufacturer.length == 120)
+    check(txtSanitized.presentationUrl.isEmpty())
+    check(TxtMetadata.parse(null).isEmpty)
+    check(TxtMetadata.parse(emptyMap()).isEmpty)
+
+    val upnpXml = """
+        <?xml version="1.0"?>
+        <root xmlns="urn:schemas-upnp-org:device-1-0">
+          <specVersion><major>1</major><minor>0</minor></specVersion>
+          <device>
+            <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
+            <friendlyName>Home Router &amp; AP</friendlyName>
+            <manufacturer>Acme Networks</manufacturer>
+            <modelName>Router X1</modelName>
+            <modelNumber>RX-100</modelNumber>
+            <serialNumber>SN--1</serialNumber>
+            <softwareVersion>2.0</softwareVersion>
+            <firmwareVersion>2.1</firmwareVersion>
+            <presentationURL>admin/index.html</presentationURL>
+            <deviceList><device><modelName>Embedded</modelName></device></deviceList>
+          </device>
+          <device><modelName>Second Device</modelName></device>
+        </root>
+    """.trimIndent()
+    val upnp = UpnpDescription.parse(upnpXml, "http://192.168.1.1:5000/desc.xml")
+    check(upnp.manufacturer == "Acme Networks")
+    check(upnp.model == "Router X1")
+    check(upnp.modelNumber == "RX-100")
+    check(upnp.serial == "SN--1")
+    check(upnp.firmware == "2.1")
+    check(upnp.presentationUrl == "http://192.168.1.1:5000/admin/index.html")
+    val softwareOnly = UpnpDescription.parse(
+        "<root><device><softwareVersion>3.0</softwareVersion>" +
+            "<presentationURL>https://192.168.1.2/</presentationURL></device></root>"
+    )
+    check(softwareOnly.firmware == "3.0")
+    check(softwareOnly.presentationUrl == "https://192.168.1.2/")
+    check(UpnpDescription.parse("<root><device><modelName>Broken").isEmpty)
+    check(UpnpDescription.parse(
+        "<!DOCTYPE x [<!ENTITY e SYSTEM 'file:///etc/passwd'>]>" +
+            "<root><device><modelName>Bad</modelName></device></root>"
+    ).isEmpty)
+    check(UpnpDescription.parse(
+        "<root><device><modelName>" + "x".repeat(200000) + "</modelName></device></root>"
+    ).isEmpty)
+    check(UpnpDescription.parse(null).isEmpty)
+    val upnpPrefixed = UpnpDescription.parse(
+        "<upnp:root xmlns:upnp=\"urn:schemas-upnp-org:device-1-0\">" +
+            "<upnp:device><upnp:manufacturer>Maker</upnp:manufacturer>" +
+            "<upnp:modelName>Model</upnp:modelName></upnp:device></upnp:root>"
+    )
+    check(upnpPrefixed.manufacturer == "Maker" && upnpPrefixed.model == "Model")
+
+    check(HttpBody.extract("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".toByteArray()) == "hello")
+    check(HttpBody.extract("HTTP/1.1 302 Found\r\nLocation: http://example.com/\r\n\r\n".toByteArray()) == null)
+    check(HttpBody.extract("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n".toByteArray()) == "hello")
+    check(HttpBody.extract("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhi".toByteArray()) == null)
+    check(HttpBody.extract("garbage".toByteArray()) == null)
+
+    val subnet = LocalSubnet("192.168.1.10", 24)
+    check(subnet.isUsable && subnet.contains("192.168.1.1") && !subnet.contains("192.168.2.1"))
+    check(!subnet.contains("8.8.8.8") && !subnet.contains("not-an-ip"))
+    check(!LocalSubnet("8.8.8.10", 24).isUsable)
+    check(UpnpLocations.allowed("http://192.168.1.1:5000/desc.xml", subnet)?.host == "192.168.1.1")
+    check(UpnpLocations.allowed("https://192.168.1.1/desc.xml", subnet) == null)
+    check(UpnpLocations.allowed("http://user:pass@192.168.1.1/desc.xml", subnet) == null)
+    check(UpnpLocations.allowed("http://192.168.2.1/desc.xml", subnet) == null)
+    check(UpnpLocations.allowed("http://example.com/desc.xml", subnet) == null)
+    check(UpnpLocations.allowed("http://192.168.1.1/desc.xml\r\nX: y", subnet) == null)
+    check(UpnpLocations.allowed("http://192.168.1.1/desc.xml", null) == null)
+
+    val identityProfile = Inventory.create("identity", "Identity")
+    val idObs = Announcement(
+        "Printer",
+        "_ipp._tcp.",
+        "192.168.10.20",
+        source = "mDNS",
+        identity = "printer",
+        manufacturer = "Brother",
+        model = "L2350DW",
+        presentationUrl = "http://192.168.10.20/"
+    )
+    val idScanned = Inventory.append(identityProfile, listOf(idObs), 110, null, null)
+    val idRow = idScanned.getJSONArray("scans").getJSONObject(0).getJSONArray("rows").getJSONObject(0)
+    val idDevice = idScanned.getJSONObject("devices").getJSONObject(idRow.getString("id"))
+    check(idDevice.getString("manufacturer") == "Brother")
+    check(idDevice.getString("model") == "L2350DW")
+    check(idRow.getString("model") == "L2350DW")
+    check(idRow.getString("presentationUrl") == "http://192.168.10.20/")
+    val idScanned2 = Inventory.append(
+        idScanned,
+        listOf(idObs.copy(manufacturer = "Other", serial = "SER-9", firmware = "1.0")),
+        111,
+        null,
+        null
+    )
+    val idDevice2 = idScanned2.getJSONObject("devices").getJSONObject(idRow.getString("id"))
+    check(idDevice2.getString("manufacturer") == "Brother")
+    check(idDevice2.getString("model") == "L2350DW")
+    check(idDevice2.getString("serial") == "SER-9")
+    check(idDevice2.getString("firmware") == "1.0")
+    val idRow2 = idScanned2.getJSONArray("scans").getJSONObject(0).getJSONArray("rows").getJSONObject(0)
+    check(idRow2.getString("serial") == "SER-9")
+
+    val serverOnly = Inventory.append(
+        Inventory.create("srv", "Srv"),
+        listOf(
+            Announcement(
+                "Router",
+                "_ssdp._tcp.",
+                "192.168.10.1",
+                kind = "Router",
+                source = "UPnP",
+                identity = "uuid:r",
+                server = "Linux/5.0 UPnP/1.0"
+            )
+        ),
+        112,
+        null,
+        null
+    )
+    check(serverOnly.getJSONObject("devices").getJSONObject("d1").getString("firmware") == "Linux/5.0 UPnP/1.0")
+    check(DeviceIdentity.fromJson(old.getJSONObject("devices").getJSONObject("d1")).isEmpty)
+    check(DeviceIdentity.KEYS.none { old.getJSONObject("devices").getJSONObject("d1").has(it) })
+    check(DeviceIdentity.fromJson(JSONObject("""{"manufacturer":null,"model":null}""")).isEmpty)
+
+    // --- v0.1.6 MAC validation and Wake-on-LAN magic packet ---
+    check(WakeOnLan.normalizeMac("aa:bb:cc:dd:ee:ff") == "AA:BB:CC:DD:EE:FF")
+    check(WakeOnLan.normalizeMac("aa-bb-cc-dd-ee-ff") == "AA:BB:CC:DD:EE:FF")
+    check(WakeOnLan.normalizeMac("AABBCCDDEEFF") == "AA:BB:CC:DD:EE:FF")
+    check(WakeOnLan.normalizeMac("") == null && WakeOnLan.normalizeMac(null) == null)
+    check(WakeOnLan.normalizeMac("AA:BB:CC:DD:EE") == null)
+    check(WakeOnLan.normalizeMac("GG:BB:CC:DD:EE:FF") == null)
+    check(WakeOnLan.normalizeMac("AA:BB:CC:DD:EE:FF:00") == null)
+    val magic = WakeOnLan.magicPacket("AA:BB:CC:DD:EE:FF")!!
+    check(magic.size == 102)
+    check((0 until 6).all { magic[it] == 0xFF.toByte() })
+    val expectedMac = byteArrayOf(
+        0xAA.toByte(), 0xBB.toByte(), 0xCC.toByte(), 0xDD.toByte(), 0xEE.toByte(), 0xFF.toByte()
+    )
+    for (copy in 0 until 16) {
+        check((0 until 6).all { magic[6 + copy * 6 + it] == expectedMac[it] })
+    }
+    check(WakeOnLan.magicPacket("not-a-mac") == null)
+    check(WakeOnLan.broadcastAddress("192.168.1.10", 24) == "192.168.1.255")
+    check(WakeOnLan.broadcastAddress("192.168.1.10", 16) == "192.168.255.255")
+    check(WakeOnLan.broadcastAddress("bad", 24) == null)
+
+    // --- v0.1.6 presence timeline derivation ---
+    val timelineProfile = Inventory.create("timeline", "Timeline")
+    val printer = Announcement("Study", "_ipp._tcp.", "192.168.10.2", source = "mDNS", identity = "printer")
+    var tl = Inventory.append(timelineProfile, listOf(printer), 100, null, null)
+    tl = Inventory.append(tl, listOf(printer), 200, null, null)
+    tl = Inventory.append(tl, listOf(printer.copy(ip = "192.168.10.3")), 300, null, null)
+    tl = Inventory.append(tl, emptyList(), 400, null, null)
+    tl = Inventory.append(tl, listOf(printer.copy(ip = "192.168.10.3")), 500, null, null)
+    val history = deviceTimeline(tl, "d1")
+    check(history.totalScans == 5 && history.seenScans == 4 && history.availability == 80)
+    check(history.availabilityText() == "4/5 scans · 80%")
+    check(history.availabilityStatus() == "Seen")
+    check(history.entries.map { it.at } == listOf(500L, 400L, 300L, 200L, 100L))
+    check(history.entries.map { it.status } == listOf("Returned", "Not seen", "Seen", "Seen", "Seen"))
+    check(history.entries[2].previousIp == "192.168.10.2")
+    check(history.entries[1].previousIp.isEmpty() && !history.entries[1].present)
+    check(history.entries[0].previousIp.isEmpty())
+    check(history.hasMissedScans)
+    check(history.firstSeenAt == 100L && history.lastSeenAt == 500L)
+    tl.getJSONObject("devices").getJSONObject("d1").put("label", "Renamed printer")
+    val renamedRows = tl.getJSONArray("scans").getJSONObject(0).getJSONArray("rows")
+    for (position in 0 until renamedRows.length()) {
+        val row = renamedRows.getJSONObject(position)
+        if (row.optString("id") == "d1") row.put("name", "Renamed")
+    }
+    check(deviceTimeline(tl, "d1") == history)
+
+    val oldBefore = old.toString()
+    val oldHistory = deviceTimeline(old, "d1")
+    check(oldHistory.totalScans == 1 && oldHistory.singleScan && oldHistory.seenScans == 1)
+    check(oldHistory.availabilityText() == "1/1" && oldHistory.availability == 100)
+    check(oldHistory.entries.single().status == "Seen")
+    check(oldHistory.entries.single().at == 1L)
+    check(old.toString() == oldBefore)
+
+    val newProfile = Inventory.append(
+        tl,
+        listOf(
+            printer.copy(
+                name = "Camera",
+                type = "_http._tcp.",
+                identity = "camera",
+                ip = "192.168.10.4"
+            )
+        ),
+        600,
+        null,
+        null
+    )
+    val cameraRow = newProfile.getJSONArray("scans").getJSONObject(0).getJSONArray("rows")
+        .objects().first { it.optString("name") == "Camera" }
+    val cameraHistory = deviceTimeline(newProfile, cameraRow.getString("id"))
+    check(cameraHistory.entries.first().status == "New")
+    check(cameraHistory.entries.drop(1).all { it.status == "Not seen" })
+    check(cameraHistory.seenScans == 1 && cameraHistory.totalScans == 6)
+
+    val emptyTimeline = deviceTimeline(Inventory.create("none", "None"), "d1")
+    check(emptyTimeline.totalScans == 0 && emptyTimeline.entries.isEmpty() && emptyTimeline.availability == 0)
+    check(emptyTimeline.availabilityText() == "No history yet")
+    check(emptyTimeline.availabilityStatus() == "Not seen")
+    check(emptyTimeline.firstSeenAt == null && emptyTimeline.lastSeenAt == null)
+    val malformed = JSONObject("""{"devices":{},"scans":[{"at":20,"rows":[]},{"at":10}]}""")
+    val malformedTimeline = deviceTimeline(malformed, "d1")
+    check(malformedTimeline.totalScans == 2 && malformedTimeline.seenScans == 0)
+    check(malformedTimeline.entries.map { it.status } == listOf("Not seen", "Not seen"))
+    check(malformedTimeline.entries.map { it.at } == listOf(20L, 10L))
+    check(DeviceTimeline(emptyList(), 10, 8, 80, null, null).availabilityStatus() == "Seen")
+    check(DeviceTimeline(emptyList(), 10, 7, 70, null, null).availabilityStatus() == "Returned")
+    check(DeviceTimeline(emptyList(), 10, 4, 40, null, null).availabilityStatus() == "Returned")
+    check(DeviceTimeline(emptyList(), 10, 3, 30, null, null).availabilityStatus() == "Not seen")
+    check(DeviceTimeline(emptyList(), 1, 1, 100, null, null).availabilityText() == "1/1")
+    check(DeviceTimeline(emptyList(), 0, 0, 0, null, null).availabilityText() == "No history yet")
+
+    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence, filter, enrichment, UPnP policy, MAC, Wake-on-LAN, timeline and regression checks.")
 }

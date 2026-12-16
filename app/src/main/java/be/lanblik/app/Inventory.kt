@@ -11,7 +11,16 @@ data class Announcement(
     val kind: String = "",
     val source: String = "",
     val identity: String = "",
-    val mac: String = ""
+    val mac: String = "",
+    val manufacturer: String = "",
+    val model: String = "",
+    val modelNumber: String = "",
+    val serial: String = "",
+    val firmware: String = "",
+    val presentationUrl: String = "",
+    val location: String = "",
+    val server: String = "",
+    val usn: String = ""
 )
 
 /** A row of one scan, plus how it relates to the comparison scan. */
@@ -180,15 +189,22 @@ object Inventory {
                 Vendor.vendorOf(mac)?.let { device.put("vendor", it) }
             }
         }
+
+        val identity = group.sortedWith(PRIMARY_ORDER)
+            .map { DeviceIdentity.fromAnnouncement(it) }
+            .fold(DeviceIdentity(), DeviceIdentity::fillMissing)
+        identity.writeTo(device, onlyMissing = true)
         devices.put(id, device)
 
-        return JSONObject()
+        val row = JSONObject()
             .put("id", id)
             .put("name", primary.name)
             .put("ip", primary.ip)
             .put("types", JSONArray(group.map { it.type }.distinct()))
             .put("kind", primary.kind.ifEmpty { kind(primary.type) })
             .put("sources", JSONArray(sources))
+        identity.writeTo(row, onlyMissing = false)
+        return row
     }
 
     /** key -> ids of devices that already used that key. */
@@ -259,4 +275,109 @@ object Inventory {
 
     private const val MAX_SCANS = 50
     private const val MAX_KEYS_PER_DEVICE = 20
+}
+
+
+/** One retained scan entry in a device's presence timeline. */
+data class TimelineEntry(
+    val at: Long,
+    val status: String,
+    val ip: String,
+    val previousIp: String
+) {
+    val present: Boolean get() = status != PresenceStatus.NOT_SEEN
+}
+
+object PresenceStatus {
+    const val SEEN = "Seen"
+    const val NEW = "New"
+    const val RETURNED = "Returned"
+    const val NOT_SEEN = "Not seen"
+}
+
+/** Presence summary derived on demand from the retained scans. */
+data class DeviceTimeline(
+    val entries: List<TimelineEntry>,
+    val totalScans: Int,
+    val seenScans: Int,
+    val availability: Int,
+    val firstSeenAt: Long?,
+    val lastSeenAt: Long?
+) {
+    val singleScan: Boolean get() = totalScans == 1
+    val hasMissedScans: Boolean get() = entries.any { !it.present }
+
+    fun availabilityText(): String = when (totalScans) {
+        0 -> "No history yet"
+        1 -> "$seenScans/$totalScans"
+        else -> "$seenScans/$totalScans scans · $availability%"
+    }
+
+    fun availabilityStatus(): String = when {
+        totalScans == 0 -> PresenceStatus.NOT_SEEN
+        availability >= 80 -> PresenceStatus.SEEN
+        availability >= 40 -> PresenceStatus.RETURNED
+        else -> PresenceStatus.NOT_SEEN
+    }
+}
+
+/** Walks retained scans from oldest to newest and labels one device in each. */
+fun deviceTimeline(profile: JSONObject, deviceId: String): DeviceTimeline {
+    val scansArray = profile.optJSONArray("scans") ?: JSONArray()
+    val scans = (0 until scansArray.length()).mapNotNull { scansArray.optJSONObject(it) }
+    val device = profile.optJSONObject("devices")?.optJSONObject(deviceId)
+    val firstAt = device?.optLong("first", 0L) ?: 0L
+
+    val chronological = mutableListOf<TimelineEntry>()
+    var olderScanAt: Long? = null
+    var previousRow: JSONObject? = null
+    for (position in scans.indices.reversed()) {
+        val scan = scans[position]
+        val at = scan.optLong("at", 0L)
+        val row = findDeviceRow(scan, deviceId)
+        val status: String
+        val previousIp: String
+        if (row == null) {
+            status = PresenceStatus.NOT_SEEN
+            previousIp = ""
+        } else {
+            status = when {
+                olderScanAt == null -> PresenceStatus.SEEN
+                previousRow != null -> PresenceStatus.SEEN
+                firstAt > olderScanAt -> PresenceStatus.NEW
+                else -> PresenceStatus.RETURNED
+            }
+            val currentIp = row.optString("ip")
+            val oldIp = previousRow?.optString("ip").orEmpty()
+            previousIp = if (oldIp.isNotEmpty() && oldIp != currentIp) oldIp else ""
+        }
+        chronological += TimelineEntry(at, status, row?.optString("ip").orEmpty(), previousIp)
+        olderScanAt = at
+        previousRow = row
+    }
+
+    val entries = chronological.asReversed()
+    val totalScans = entries.size
+    val seenScans = entries.count { it.present }
+    val availability = if (totalScans == 0) 0 else {
+        kotlin.math.round(seenScans * 100.0 / totalScans).toInt()
+    }
+    val presentEntries = entries.filter { it.present }
+    return DeviceTimeline(
+        entries = entries,
+        totalScans = totalScans,
+        seenScans = seenScans,
+        availability = availability,
+        firstSeenAt = presentEntries.minOfOrNull { it.at },
+        lastSeenAt = presentEntries.maxOfOrNull { it.at }
+    )
+}
+
+private fun findDeviceRow(scan: JSONObject, deviceId: String): JSONObject? {
+    val rows = scan.optJSONArray("rows") ?: return null
+    for (position in 0 until rows.length()) {
+        val row = rows.optJSONObject(position) ?: continue
+        if (row.optString("id") == deviceId) return row
+    }
+    return null
 }
