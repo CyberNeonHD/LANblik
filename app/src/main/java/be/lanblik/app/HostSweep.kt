@@ -5,12 +5,9 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Handler
 import java.io.File
-import java.net.ConnectException
 import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.SocketTimeoutException
 import java.util.Collections
 import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
@@ -151,23 +148,16 @@ internal class HostSweep(
     private fun probe(host: String): Boolean {
         for (port in PROBE_PORTS) {
             if (closed.get()) return false
-            val socket = Socket()
-            sockets.add(socket)
-            try {
-                runCatching { network.bindSocket(socket) }
-                socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-                return true
-            } catch (e: ConnectException) {
-                // A refused connection (RST) still proves the host exists.
-                if (e.message.orEmpty().contains("refused", ignoreCase = true)) return true
-            } catch (e: SocketTimeoutException) {
-                // Filtered port; try the next one.
-            } catch (e: Exception) {
-                // Unreachable host, no route, or a permission problem.
-            } finally {
-                sockets.remove(socket)
-                runCatching { socket.close() }
-            }
+            val status = TcpConnect.probeStatus(
+                network,
+                host,
+                port,
+                CONNECT_TIMEOUT_MS,
+                { socket -> sockets.add(socket) },
+                { socket -> sockets.remove(socket) }
+            )
+            // An accepted or refused connection (RST) proves the host exists.
+            if (status == PortStatus.OPEN || status == PortStatus.CLOSED) return true
         }
         return false
     }

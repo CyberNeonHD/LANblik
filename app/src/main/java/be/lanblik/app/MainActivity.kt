@@ -39,6 +39,7 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.DatagramSocket
@@ -96,8 +97,14 @@ class MainActivity : Activity() {
     private var tab = 0
     private var index = 0
     private var base = 1
+    private var baseManual = false
     private var query = ""
     private var filter = "All"
+
+    private data class WatchNotice(val profileId: String, val changes: WatchChanges)
+    private var watchNotice: WatchNotice? = null
+    private var portProbe: PortProbe? = null
+    private var portDialog: AlertDialog? = null
 
     private var scan: Discovery? = null
     private var confirmedSession = ""
@@ -225,6 +232,10 @@ class MainActivity : Activity() {
         visible = false
         handler.removeCallbacks(refresh)
         scan?.cancel()
+        portProbe?.cancel()
+        portProbe = null
+        runCatching { portDialog?.dismiss() }
+        portDialog = null
         val copy = synchronized(wakeSockets) { wakeSockets.toList() }
         copy.forEach { runCatching { it.close() } }
         super.onStop()
@@ -422,9 +433,13 @@ class MainActivity : Activity() {
             return
         }
 
+        watchBanner(current)
         label(content, "Last scan", 20, ink, bold = true)
         label(content, stamp(latest.optLong("at", 0L)))
-        stats(Inventory.compare(current, 0, 1))
+        val compareBase = comparisonBase(current, 0)
+        stats(Inventory.compare(current, 0, compareBase))
+        watchlistCard(current, compareBase)
+        baselineCard(current)
         val deviceCount = latest.optJSONArray("rows")?.length() ?: 0
         diagnosticsCard(latest, deviceCount)
         shareSnapshotEntry(hasScan = true)
@@ -516,7 +531,7 @@ class MainActivity : Activity() {
             if (tab == 1) {
                 showShareDialog(current, index, base, filter, query)
             } else {
-                showShareDialog(current, 0, 1, "All", "")
+                showShareDialog(current, 0, comparisonBase(current, 0), "All", "")
             }
         }
         if (!hasScan) label(content, "Run a scan first to share a snapshot.", 13, muted)
@@ -780,9 +795,417 @@ class MainActivity : Activity() {
         tab = 1
         index = 0
         base = 1
+        baseManual = false
         query = ""
         filter = state
         render()
+    }
+
+    private fun scansOf(profileJson: JSONObject): List<JSONObject> =
+        profileJson.optJSONArray("scans")?.objects().orEmpty()
+
+    private fun comparisonBase(profileJson: JSONObject, scanIndex: Int): Int {
+        val scans = scansOf(profileJson)
+        if (baseManual) return base
+        val baseline = Baseline.defaultBaselineIndex(scans, scanIndex)
+        return if (baseline >= 0) baseline else scans.size
+    }
+
+    private fun watchBanner(profileJson: JSONObject) {
+        val pending = watchNotice ?: return
+        if (pending.profileId != profileJson.optString("id") || !pending.changes.hasChanges) return
+        val card = column().apply {
+            background = panel(returnedBadge, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(8))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val title = label(card, pending.changes.summary(), 15, returnedText, bold = true)
+        title.isAccessibilityHeading = true
+        val body = label(card, "Watched device changes since the previous scan.", 13, ink)
+        body.setLineSpacing(dp(2).toFloat(), 1f)
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        card.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        dialogButton(actions, "View watched", accent = true, description = "View watched devices") {
+            watchNotice = null
+            tab = 1
+            index = 0
+            base = 1
+            baseManual = false
+            query = ""
+            filter = "Watched"
+            render()
+        }
+        dialogButton(actions, "Dismiss", accent = false, description = "Dismiss watch changes") {
+            watchNotice = null
+            render()
+        }
+    }
+
+    private fun watchlistCard(profileJson: JSONObject, compareBase: Int) {
+        val entries = Watchlist.entries(profileJson, 0, compareBase)
+        val card = column().apply {
+            background = panel(Color.WHITE, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val heading = label(card, "Watchlist (${entries.size})", 15, ink, bold = true)
+        heading.isAccessibilityHeading = true
+        if (entries.isEmpty()) {
+            val hint = label(card, "No watched devices yet — tap ☆ on a device to pin it here.", 13, muted)
+            hint.setLineSpacing(dp(2).toFloat(), 1f)
+            return
+        }
+        for (entry in entries) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(48)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = RippleDrawable(
+                    ColorStateList.valueOf(Color.argb(24, 16, 36, 46)),
+                    pill(cardTint),
+                    null
+                )
+                isClickable = true
+                isFocusable = true
+            }
+            row.addView(TextView(this).apply {
+                text = icons[entry.kind] ?: "◇"
+                textSize = 20f
+                setTextColor(ink)
+                gravity = Gravity.CENTER
+                background = panel(lime, 12)
+            }, LinearLayout.LayoutParams(dp(40), dp(40)))
+            val titles = column().apply { setPadding(dp(10), 0, dp(8), 0) }
+            titles.addView(TextView(this).apply {
+                text = entry.name
+                textSize = 15f
+                setTextColor(ink)
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            val lastText = if (entry.lastSeenAt > 0L) stamp(entry.lastSeenAt) else ""
+            val subtitle = if (entry.present) {
+                val ipText = entry.ip.ifEmpty { "Address unavailable" }
+                if (lastText.isNotEmpty()) "$ipText · Last seen $lastText" else "$ipText · Last seen unavailable"
+            } else {
+                if (lastText.isNotEmpty()) "Missing since $lastText" else "Not seen in the latest scan"
+            }
+            titles.addView(TextView(this).apply {
+                text = subtitle
+                textSize = 12f
+                setTextColor(muted)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(2), 0, 0)
+            })
+            row.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
+            val (statusColor, statusText) = statusPalette(entry.status)
+            row.addView(badge(entry.status, statusColor, statusText))
+            val presence = if (entry.present) "present" else "not seen"
+            row.contentDescription = "${entry.name}, watched, $presence, ${entry.status}, $subtitle. " +
+                "Double tap for details."
+            row.setOnClickListener { openWatchDetail(profileJson, entry) }
+            card.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        }
+    }
+
+    private fun openWatchDetail(profileJson: JSONObject, entry: WatchEntry) {
+        val row = lastKnownRow(profileJson, entry.deviceId) ?: JSONObject()
+            .put("id", entry.deviceId)
+            .put("name", entry.name)
+            .put("ip", entry.ip)
+            .put("kind", entry.kind)
+            .put("types", JSONArray())
+            .put("sources", JSONArray())
+        detail(profileJson, ResultRow(row, entry.status))
+    }
+
+    private fun lastKnownRow(profileJson: JSONObject, deviceId: String): JSONObject? {
+        for (scan in scansOf(profileJson)) {
+            val rows = scan.optJSONArray("rows") ?: continue
+            for (position in 0 until rows.length()) {
+                val row = rows.optJSONObject(position) ?: continue
+                if (row.optString("id") == deviceId) return row
+            }
+        }
+        return null
+    }
+
+    private fun baselineCard(profileJson: JSONObject) {
+        val scans = scansOf(profileJson)
+        val unexpected = Baseline.unexpectedDevices(profileJson, 0)
+        val card = column().apply {
+            background = panel(Color.WHITE, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val heading = label(card, "Pinned baseline", 15, ink, bold = true)
+        heading.isAccessibilityHeading = true
+        if (!unexpected.hasBaseline) {
+            val body = label(
+                card,
+                "No pinned baseline yet — pin a scan in History to compare against a known-good state.",
+                13,
+                muted
+            )
+            body.setLineSpacing(dp(2).toFloat(), 1f)
+            button(card, "Open History", accent = false) { go(2) }
+            return
+        }
+        val baselineScan = scans.getOrNull(unexpected.baselineIndex)
+        val dateText = baselineScan?.let { stamp(it.optLong("at", 0L)) } ?: stamp(unexpected.baselineAt)
+        val titleText = if (unexpected.count == 0) {
+            "No unexpected devices"
+        } else {
+            "Unexpected devices: ${unexpected.count}"
+        }
+        val title = label(card, titleText, 15, ink, bold = true)
+        title.contentDescription = "Unexpected devices, ${unexpected.count}, " +
+            "compared with pinned baseline from $dateText"
+        val note = label(card, "Compared with pinned baseline $dateText.", 13, muted)
+        note.setLineSpacing(dp(2).toFloat(), 1f)
+        if (unexpected.count > 0) {
+            val shown = unexpected.devices.take(4).joinToString(", ") { device ->
+                val address = if (device.ip.isNotEmpty()) " (${device.ip})" else ""
+                device.name + address
+            }
+            val more = if (unexpected.count > 4) " and ${unexpected.count - 4} more" else ""
+            val names = label(card, shown + more, 13, ink)
+            names.setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        button(
+            card,
+            "Compare devices",
+            accent = unexpected.count > 0,
+            description = "Compare latest scan with pinned baseline"
+        ) {
+            tab = 1
+            index = 0
+            base = 1
+            baseManual = false
+            query = ""
+            filter = "All"
+            render()
+        }
+    }
+
+    // ------------------------------------------------------- port inspector
+
+    private fun portStatusPalette(status: String): Pair<Int, Int> = when (status) {
+        PortStatus.OPEN -> seenBadge to green
+        PortStatus.FILTERED -> returnedBadge to returnedText
+        else -> absentBadge to absentText
+    }
+
+    private fun portResultRow(port: Int, status: String, description: String): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(40)
+            setPadding(dp(4), dp(6), dp(14), dp(6))
+            isFocusable = true
+        }
+        row.addView(TextView(this).apply {
+            text = PortInspector.rowTitle(port)
+            textSize = 14f
+            setTextColor(ink)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        val known = status == PortStatus.OPEN || status == PortStatus.CLOSED || status == PortStatus.FILTERED
+        val (backgroundColor, textColor) = if (known) {
+            portStatusPalette(status)
+        } else {
+            cardTint to muted
+        }
+        row.addView(badge(status, backgroundColor, textColor))
+        row.contentDescription = description
+        return row
+    }
+
+    private fun startPortInspection(
+        profileJson: JSONObject,
+        deviceId: String,
+        name: String,
+        host: String
+    ) {
+        if (portProbe != null) {
+            notice("An inspection is already running.")
+            return
+        }
+        val current = readRadio()
+        val network = current.network
+        if (network == null) {
+            val message = "Wi-Fi unavailable — connect to Wi-Fi to inspect ports."
+            notice(message)
+            announce(message)
+            return
+        }
+        if (host.isBlank()) {
+            val message = "No IP address for $name — port inspection needs an IPv4 address."
+            notice(message)
+            announce(message)
+            return
+        }
+        if (!PortInspector.isValidIPv4(host)) {
+            val message = "Port inspection works with IPv4 addresses only."
+            notice(message)
+            announce(message)
+            return
+        }
+
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        view.addView(TextView(this).apply {
+            text = "Port inspector"
+            textSize = 22f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+        })
+        view.addView(TextView(this).apply {
+            text = "$name · $host"
+            textSize = 13f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        })
+        view.addView(TextView(this).apply {
+            text = "On-demand only — routine scans never probe ports. " +
+                "Inspection is local and read-only; nothing is changed on your network."
+            textSize = 13f
+            setTextColor(muted)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(8), 0, 0)
+        })
+
+        val progress = TextView(this).apply {
+            text = "Checking ${PortInspector.PORTS.size} ports on this device…"
+            textSize = 14f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(12), 0, dp(4))
+        }
+        view.addView(progress)
+        val list = column()
+        view.addView(list, LinearLayout.LayoutParams(-1, -2))
+
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+
+        var finished = false
+        var activeProbe: PortProbe? = null
+        val resultsByPort = mutableMapOf<Int, PortResult>()
+        var lastAnnounce = 0L
+        lateinit var dialog: AlertDialog
+
+        fun renderRows(done: Boolean) {
+            list.removeAllViews()
+            if (done) {
+                val ordered = PortInspector.PORTS.mapNotNull { resultsByPort[it.port] }
+                for ((status, items) in PortInspector.grouped(ordered)) {
+                    list.addView(TextView(this).apply {
+                        text = "$status (${items.size})"
+                        textSize = 13f
+                        setTextColor(green)
+                        setTypeface(null, Typeface.BOLD)
+                        isAccessibilityHeading = true
+                        setPadding(0, dp(8), 0, dp(2))
+                    })
+                    for (result in items) {
+                        list.addView(portResultRow(
+                            result.port,
+                            result.status,
+                            PortInspector.contentDescription(result.port, result.status)
+                        ))
+                    }
+                }
+                if (ordered.isEmpty()) label(list, "No ports were checked.", 13, muted)
+            } else {
+                for (spec in PortInspector.PORTS) {
+                    val result = resultsByPort[spec.port]
+                    val status = result?.status ?: "Checking…"
+                    list.addView(portResultRow(
+                        spec.port,
+                        status,
+                        PortInspector.rowTitle(spec.port) + ", " + status.lowercase()
+                    ))
+                }
+            }
+        }
+
+        val cancelButton = dialogButton(
+            actions,
+            "Cancel",
+            accent = false,
+            description = "Cancel port inspection"
+        ) {
+            if (finished) {
+                dialog.dismiss()
+            } else {
+                activeProbe?.cancel()
+                activeProbe = null
+                portProbe = null
+                val message = "Inspection cancelled."
+                dialog.dismiss()
+                notice(message)
+                announce(message)
+            }
+        }
+
+        renderRows(done = false)
+
+        val listener = object : PortProbeListener {
+            override fun onPortProgress(completed: Int, total: Int, result: PortResult) {
+                if (finished) return
+                resultsByPort[result.port] = result
+                progress.text = "Checking ports… $completed of $total"
+                renderRows(done = false)
+                val now = System.currentTimeMillis()
+                if (now - lastAnnounce >= ANNOUNCE_INTERVAL_MS) {
+                    lastAnnounce = now
+                    announce("Port inspection, $completed of $total checked.")
+                }
+            }
+
+            override fun onPortsFinished(results: List<PortResult>) {
+                if (finished) return
+                finished = true
+                activeProbe = null
+                portProbe = null
+                resultsByPort.clear()
+                for (result in results) resultsByPort[result.port] = result
+                val summary = PortInspector.summary(results)
+                progress.text = summary
+                renderRows(done = true)
+                cancelButton.text = "Close"
+                cancelButton.contentDescription = "Close port inspection"
+                announce(summary)
+                val source = profile ?: profileJson
+                val updated = PortInspector.merge(source, deviceId, System.currentTimeMillis(), results)
+                if (updated != null && persist(updated)) {
+                    notice("Inspection saved.")
+                    render()
+                } else {
+                    notice("Could not save inspection result.")
+                }
+            }
+        }
+
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        dialog.setOnDismissListener {
+            activeProbe?.cancel()
+            activeProbe = null
+            portProbe = null
+            if (portDialog === dialog) portDialog = null
+        }
+        val probe = PortProbe(network, host, handler, listener)
+        activeProbe = probe
+        portProbe = probe
+        portDialog = dialog
+        styleDialog(dialog)
+        probe.start()
     }
 
     // -------------------------------------------------------------- profiles
@@ -823,6 +1246,7 @@ class MainActivity : Activity() {
     private fun selectProfile(position: Int) {
         profile = profiles.getOrNull(position) ?: return
         confirmedSession = ""
+        watchNotice = null
         go(0)
     }
 
@@ -882,6 +1306,7 @@ class MainActivity : Activity() {
         profiles.remove(target)
         profile = profiles.firstOrNull()
         confirmedSession = ""
+        watchNotice = null
         go(0)
     }
 
@@ -1349,6 +1774,7 @@ class MainActivity : Activity() {
         profiles.addAll(0, plan.profiles)
         profile = plan.profiles.firstOrNull()
         confirmedSession = ""
+        watchNotice = null
         val names = plan.profiles.joinToString(", ") { it.optString("name") }
         val prefix = if (plan.profileCount == 1) {
             "Imported 1 profile"
@@ -1384,7 +1810,12 @@ class MainActivity : Activity() {
                     name.contains(activeQuery, ignoreCase = true) ||
                     row.optString("name").contains(activeQuery, ignoreCase = true) ||
                     ip.contains(activeQuery, ignoreCase = true)
-                Evidence.matchesFilter(result, activeFilter) && queryMatch
+                val filterMatch = if (activeFilter == "Watched") {
+                    Watchlist.isWatched(device)
+                } else {
+                    Evidence.matchesFilter(result, activeFilter)
+                }
+                filterMatch && queryMatch
             }
         }
         var includeIp = false
@@ -1568,6 +1999,7 @@ class MainActivity : Activity() {
     private fun startScan(current: Radio, target: JSONObject) {
         val network = current.network ?: return
         scanSession = current.session
+        watchNotice = null
         scanToken++
         val token = scanToken
         liveProbes = Probe.ALL.associateWith { LiveProbe(ProbePhase.PENDING) }
@@ -1621,6 +2053,11 @@ class MainActivity : Activity() {
                         diagnostics
                     )
                     if (persist(saved)) {
+                        val changes = Watchlist.changes(saved, 0, 1)
+                        if (!changes.baseline && changes.hasChanges) {
+                            watchNotice = WatchNotice(saved.optString("id"), changes)
+                            announce(changes.summary())
+                        }
                         notice(scanSummary(saved))
                         go(0)
                     }
@@ -1645,17 +2082,132 @@ class MainActivity : Activity() {
     }
 
     private fun history() {
-        val scans = profile?.optJSONArray("scans")?.objects().orEmpty()
-        if (scans.isEmpty()) {
+        val current = profile
+        val scans = current?.optJSONArray("scans")?.objects().orEmpty()
+        if (current == null || scans.isEmpty()) {
             label(content, "No saved scans.")
             return
         }
+        val pinnedCount = scans.count { Baseline.isPinned(it) }
+        if (pinnedCount > 0) {
+            val text = if (pinnedCount == 1) {
+                "1 pinned baseline. Default comparison uses the newest pinned scan."
+            } else {
+                "$pinnedCount pinned baselines. Default comparison uses the newest pinned scan."
+            }
+            label(content, text, 13, muted)
+        } else {
+            label(content, "Pin a scan as a known-good baseline so it survives the 50-scan limit.", 13, muted)
+        }
         scans.forEachIndexed { position, scan ->
-            val warnings = ScanDiagnostics.scanWarnings(scan)
-            val suffix = if (warnings.isNotEmpty()) " · check" else ""
-            val summary = stamp(scan.optLong("at", 0L)) + "   ·   " +
-                (scan.optJSONArray("rows")?.length() ?: 0) + " visible" + suffix
-            button(content, summary) { chooseComparison(scans, position) }
+            historyRow(current, scans, position, scan)
+        }
+    }
+
+    private fun historyRow(
+        profileJson: JSONObject,
+        scans: List<JSONObject>,
+        position: Int,
+        scan: JSONObject
+    ) {
+        val pinned = Baseline.isPinned(scan)
+        val at = scan.optLong("at", 0L)
+        val warnings = ScanDiagnostics.scanWarnings(scan)
+        val suffix = if (warnings.isNotEmpty()) " · check" else ""
+        val summary = stamp(at) + "   ·   " +
+            (scan.optJSONArray("rows")?.length() ?: 0) + " visible" + suffix
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        content.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+        val main = column().apply {
+            background = RippleDrawable(
+                ColorStateList.valueOf(Color.argb(24, 16, 36, 46)),
+                pill(Color.WHITE),
+                null
+            )
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            minimumHeight = dp(48)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { chooseComparison(scans, position) }
+        }
+        val titleLine = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        titleLine.addView(TextView(this).apply {
+            text = summary
+            textSize = 15f
+            setTextColor(ink)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        if (pinned) {
+            titleLine.addView(
+                badge("Pinned", seenBadge, green),
+                LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) }
+            )
+        }
+        main.addView(titleLine)
+        if (pinned) {
+            main.addView(TextView(this).apply {
+                text = "Pinned baseline · kept beyond the 50-scan limit"
+                textSize = 12f
+                setTextColor(green)
+                setPadding(0, dp(2), 0, 0)
+            })
+        }
+        main.contentDescription = "$summary" +
+            (if (pinned) ", pinned baseline" else "") +
+            ". Double tap to compare or view diagnostics."
+        row.addView(main, LinearLayout.LayoutParams(0, -2, 1f))
+
+        val pinButton = TextView(this).apply {
+            text = if (pinned) "Unpin" else "Pin"
+            textSize = 14f
+            setTextColor(ink)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            minimumHeight = dp(48)
+            minimumWidth = dp(56)
+            isFocusable = true
+            isClickable = true
+            contentDescription = if (pinned) {
+                "Unpin baseline scan from ${stamp(at)}"
+            } else {
+                "Pin scan from ${stamp(at)} as baseline"
+            }
+            background = RippleDrawable(
+                ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
+                pill(if (pinned) lime else Color.WHITE),
+                null
+            )
+            setOnClickListener { togglePin(profileJson, scans, position) }
+        }
+        row.addView(pinButton, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(8) })
+    }
+
+    private fun togglePin(profileJson: JSONObject, scans: List<JSONObject>, position: Int) {
+        val scan = scans.getOrNull(position) ?: return
+        val at = scan.optLong("at", 0L)
+        val pinned = Baseline.isPinned(scan)
+        val result = Baseline.setPinned(profileJson, position, !pinned)
+        if (!result.ok) {
+            val message = result.error ?: "Could not update baseline."
+            notice(message)
+            announce(message)
+            return
+        }
+        if (persist(result.profile)) {
+            val message = if (pinned) {
+                "Baseline cleared for scan from ${stamp(at)}."
+            } else {
+                "Pinned scan from ${stamp(at)} as baseline."
+            }
+            notice(message)
+            announce(message)
+            render()
         }
     }
 
@@ -1666,6 +2218,7 @@ class MainActivity : Activity() {
             .setItems(choices.toTypedArray()) { _, choice ->
                 index = selected
                 base = selected + 1 + choice
+                baseManual = true
                 tab = 1
                 query = ""
                 filter = "All"
@@ -1741,7 +2294,14 @@ class MainActivity : Activity() {
             shareSnapshotEntry(hasScan = false)
             return
         }
+        base = comparisonBase(current, index)
         label(content, stamp(selected.optLong("at", 0L)))
+        val scans = scansOf(current)
+        if (!baseManual && Baseline.defaultBaselineIsPinned(scans, index)) {
+            scans.getOrNull(base)?.let { pinned ->
+                label(content, "Compared with pinned baseline ${stamp(pinned.optLong("at", 0L))}", 13, green)
+            }
+        }
         shareSnapshotEntry(hasScan = true)
 
         val search = EditText(this).apply {
@@ -1756,7 +2316,7 @@ class MainActivity : Activity() {
         }
         content.addView(search, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
 
-        val filters = listOf("All", "Visible", "New", "Returned", "Not seen", "Unconfirmed")
+        val filters = listOf("All", "Visible", "New", "Returned", "Not seen", "Unconfirmed", "Watched")
         button(content, "Filter · $filter", accent = filter != "All") {
             AlertDialog.Builder(this)
                 .setItems(filters.toTypedArray()) { _, choice ->
@@ -1790,18 +2350,41 @@ class MainActivity : Activity() {
             val device = profileJson.getJSONObject("devices").getJSONObject(row.getString("id"))
             val name = device.optString("label").ifEmpty { row.getString("name") }
             val ip = row.optString("ip")
-            if (!matchesFilter(result) || !matchesQuery(name, row.getString("name"), ip)) continue
+            if (!matchesFilter(result, profileJson) || !matchesQuery(name, row.getString("name"), ip)) continue
 
             val kind = device.optString("icon").ifEmpty { row.optString("kind") }
             deviceRow(list, name, ip, icons[kind] ?: "◇", result.status, Evidence.ofRow(row)) {
                 detail(profileJson, result)
             }
         }
-        if (list.childCount == 0) label(list, "No matching devices.")
+        if (list.childCount == 0) {
+            val watched = Watchlist.watchedCount(profileJson)
+            if (filter == "Watched" && watched == 0) {
+                list.addView(TextView(this).apply {
+                    text = "No watched devices yet — tap ☆ on a device to pin it here."
+                    textSize = 13f
+                    setTextColor(muted)
+                    setLineSpacing(dp(2).toFloat(), 1f)
+                    setPadding(0, dp(10), 0, dp(4))
+                })
+                button(list, "View all devices") {
+                    filter = "All"
+                    query = ""
+                    render()
+                }
+            } else {
+                label(list, "No matching devices.")
+            }
+        }
     }
 
-    private fun matchesFilter(result: ResultRow): Boolean =
-        Evidence.matchesFilter(result, filter)
+    private fun matchesFilter(result: ResultRow, profileJson: JSONObject): Boolean {
+        if (filter == "Watched") {
+            val device = profileJson.optJSONObject("devices")?.optJSONObject(result.data.optString("id"))
+            return Watchlist.isWatched(device)
+        }
+        return Evidence.matchesFilter(result, filter)
+    }
 
     private fun matchesQuery(vararg values: String): Boolean =
         values.any { it.contains(query, ignoreCase = true) }
@@ -1819,7 +2402,24 @@ class MainActivity : Activity() {
         val timeline = deviceTimeline(profileJson, id)
 
         val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
-        view.addView(detailHeader(name, ip, kind, result.status))
+        lateinit var dialog: AlertDialog
+        var activeProfile = profileJson
+        var watched = Watchlist.isWatched(device)
+        val (header, star) = detailHeader(name, ip, kind, result.status, watched)
+        view.addView(header)
+        star.setOnClickListener {
+            val next = !watched
+            val updated = Watchlist.setWatched(activeProfile, id, next)
+            if (persist(updated)) {
+                activeProfile = updated
+                watched = next
+                applyWatchStar(star, name, watched)
+                val message = if (watched) "Watching $name" else "Removed $name from watchlist"
+                notice(message)
+                announce(message)
+                render()
+            }
+        }
 
         val types = row.optJSONArray("types")
             ?.let { array -> (0 until array.length()).map { array.optString(it) } }
@@ -1908,8 +2508,52 @@ class MainActivity : Activity() {
             }
         }
 
+        val inspection = PortInspector.parse(device)
+        val inspectorCard = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+        }
+        view.addView(inspectorCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val inspectorTitle = TextView(this).apply {
+            text = "Port inspector"
+            textSize = 15f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        inspectorCard.addView(inspectorTitle)
+        listOf(
+            "On-demand only — routine scans never probe ports.",
+            "Checks ${PortInspector.PORTS.size} common ports on this device only. " +
+                "Nothing is changed on your network. Inspection is local and read-only."
+        ).forEach { line ->
+            inspectorCard.addView(TextView(this).apply {
+                text = line
+                textSize = 13f
+                setTextColor(muted)
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setPadding(0, dp(2), 0, dp(2))
+            })
+        }
+        if (inspection == null) {
+            detailRow(inspectorCard, "Last inspected", "Not inspected yet.")
+        } else {
+            detailRow(inspectorCard, "Last inspected", stamp(inspection.at))
+            detailRow(inspectorCard, "Open ports", PortInspector.openSummary(inspection.open))
+        }
+        button(
+            inspectorCard,
+            "Inspect open ports",
+            accent = true,
+            description = "Inspect open ports on $name"
+        ) {
+            dialog.dismiss()
+            startPortInspection(activeProfile, id, name, ip)
+        }
+
         val historyButton = button(view, "View history") {
-            showHistory(profileJson, id, name)
+            showHistory(activeProfile, id, name)
         }
         historyButton.contentDescription = "View presence history for $name"
 
@@ -1976,10 +2620,9 @@ class MainActivity : Activity() {
 
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
-        lateinit var dialog: AlertDialog
         dialogButton(actions, "Edit", accent = true) {
             dialog.dismiss()
-            editDevice(profileJson, id)
+            editDevice(activeProfile, id)
         }
         dialogButton(actions, "Close", accent = false) { dialog.dismiss() }
 
@@ -2189,7 +2832,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun detailHeader(name: String, ip: String, kind: String, status: String): LinearLayout {
+    private fun detailHeader(
+        name: String,
+        ip: String,
+        kind: String,
+        status: String,
+        watched: Boolean
+    ): Pair<LinearLayout, TextView> {
         val (badgeColor, badgeText) = statusPalette(status)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2219,8 +2868,31 @@ class MainActivity : Activity() {
             setPadding(0, dp(3), 0, 0)
         })
         header.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
+        val star = TextView(this).apply {
+            textSize = 24f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
+            isClickable = true
+            isFocusable = true
+        }
+        applyWatchStar(star, name, watched)
+        header.addView(star, LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(4) })
         header.addView(badge(status, badgeColor, badgeText))
-        return header
+        return header to star
+    }
+
+    private fun applyWatchStar(star: TextView, name: String, watched: Boolean) {
+        star.text = if (watched) "★" else "☆"
+        star.setTextColor(if (watched) warning else muted)
+        star.background = RippleDrawable(
+            ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
+            panel(if (watched) returnedBadge else cardTint, 24),
+            null
+        )
+        star.contentDescription = "Watch $name, " +
+            (if (watched) "watched" else "not watched") + ". Double tap to toggle."
     }
 
     private fun editDevice(profileJson: JSONObject, id: String) {
@@ -2291,6 +2963,51 @@ class MainActivity : Activity() {
         }
         view.addView(mac, LinearLayout.LayoutParams(-1, -2))
 
+        caption("Watchlist")
+        var watched = Watchlist.isWatched(device)
+        val watchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = RippleDrawable(
+                ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
+                pill(Color.WHITE),
+                null
+            )
+            isClickable = true
+            isFocusable = true
+        }
+        val watchStar = TextView(this).apply {
+            textSize = 22f
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+        }
+        val watchText = TextView(this).apply {
+            textSize = 15f
+            setTextColor(ink)
+            setPadding(dp(8), 0, 0, 0)
+        }
+        watchRow.addView(watchStar, LinearLayout.LayoutParams(dp(36), dp(36)))
+        watchRow.addView(watchText, LinearLayout.LayoutParams(0, -2, 1f))
+        view.addView(watchRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+
+        fun refreshWatchRow() {
+            watchStar.text = if (watched) "★" else "☆"
+            watchStar.setTextColor(if (watched) warning else muted)
+            watchText.text = if (watched) "Watched" else "Not watched"
+            watchRow.contentDescription = "Watch this device, " +
+                (if (watched) "watched" else "not watched") + ". Double tap to toggle."
+        }
+        watchRow.setOnClickListener {
+            watched = !watched
+            refreshWatchRow()
+            watchRow.announceForAccessibility(
+                if (watched) "Watching this device." else "Removed from watchlist."
+            )
+        }
+        refreshWatchRow()
+
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
         lateinit var dialog: AlertDialog
@@ -2314,7 +3031,8 @@ class MainActivity : Activity() {
                 val vendor = Vendor.vendorOf(normalized)
                 if (vendor != null) device.put("vendor", vendor) else device.remove("vendor")
             }
-            if (persist(updated)) {
+            val saved = Watchlist.setWatched(updated, id, watched)
+            if (persist(saved)) {
                 dialog.dismiss()
                 render()
             }
@@ -2368,6 +3086,7 @@ class MainActivity : Activity() {
         tab = newTab
         index = 0
         base = 1
+        baseManual = false
         filter = "All"
         query = ""
         render()

@@ -119,7 +119,7 @@ object Inventory {
             scan.put(ScanDiagnostics.KEY, diagnostics.toJson(rows.length()))
         }
         val previousScans = scanObjects(profile)
-        val scans = listOf(scan) + previousScans.take(MAX_SCANS - 1)
+        val scans = Baseline.retainScans(listOf(scan) + previousScans, MAX_SCANS)
 
         // Devices no longer present in any retained scan and without user data are dropped.
         dropUnusedDevices(devices, scans)
@@ -249,7 +249,9 @@ object Inventory {
             .filter { device ->
                 val id = device.optString("id", "")
                 id.isNotEmpty() && id !in retained &&
-                    listOf("label", "icon", "note").all { device.optString(it).isEmpty() }
+                    listOf("label", "icon", "note").all { device.optString(it).isEmpty() } &&
+                    !Watchlist.isWatched(device) &&
+                    !device.has("portInspection")
             }
             .forEach { devices.remove(it.optString("id")) }
     }
@@ -397,4 +399,325 @@ private fun findDeviceRow(scan: JSONObject, deviceId: String): JSONObject? {
         if (row.optString("id") == deviceId) return row
     }
     return null
+}
+
+/** One device on the profile watchlist, with its state in the selected scan. */
+data class WatchEntry(
+    val deviceId: String,
+    val name: String,
+    val ip: String,
+    val kind: String,
+    val status: String,
+    val present: Boolean,
+    val lastSeenAt: Long
+)
+
+enum class WatchChangeKind(val label: String) {
+    MISSING("missing"),
+    RETURNED("returned"),
+    NEWLY_SEEN("newly seen")
+}
+
+/** One watched device whose presence changed between the latest and previous scan. */
+data class WatchChange(
+    val deviceId: String,
+    val name: String,
+    val ip: String,
+    val kind: WatchChangeKind
+)
+
+data class WatchChanges(
+    val baseline: Boolean,
+    val changes: List<WatchChange>
+) {
+    val hasChanges: Boolean get() = changes.isNotEmpty()
+
+    fun summary(): String {
+        if (changes.isEmpty()) return ""
+        val prefix = if (changes.size == 1) "1 watched change" else "${changes.size} watched changes"
+        return prefix + ": " + changes.joinToString(", ") { "${it.name} ${it.kind.label}" }
+    }
+}
+
+/**
+ * Watchlist helpers stored as an optional boolean on device records.
+ * Missing fields default to not watched, so older profiles load unchanged.
+ */
+object Watchlist {
+    const val KEY = "watch"
+
+    fun isWatched(device: JSONObject?): Boolean = device != null && device.optBoolean(KEY, false)
+
+    /** Returns a copy of [profile] with the watch flag changed; input is not mutated. */
+    fun setWatched(profile: JSONObject, deviceId: String, watched: Boolean): JSONObject {
+        val copy = JSONObject(profile.toString())
+        val device = copy.optJSONObject("devices")?.optJSONObject(deviceId) ?: return copy
+        device.put(KEY, watched)
+        return copy
+    }
+
+    fun watchedCount(profile: JSONObject): Int {
+        val devices = profile.optJSONObject("devices") ?: return 0
+        var count = 0
+        val keys = devices.keys()
+        while (keys.hasNext()) {
+            if (isWatched(devices.optJSONObject(keys.next()))) count++
+        }
+        return count
+    }
+
+    /** Current watchlist state in the scan at [index], sorted by display name. */
+    fun entries(profile: JSONObject, index: Int = 0, base: Int = 1): List<WatchEntry> {
+        val devices = profile.optJSONObject("devices") ?: return emptyList()
+        val scans = scanList(profile)
+        val latest = scans.getOrNull(index)
+        val compared = Inventory.compare(profile, index, base).associateBy { it.data.optString("id") }
+        val entries = mutableListOf<WatchEntry>()
+        val keys = devices.keys()
+        while (keys.hasNext()) {
+            val device = devices.optJSONObject(keys.next()) ?: continue
+            if (!isWatched(device)) continue
+            val id = device.optString("id")
+            if (id.isEmpty()) continue
+            val latestRow = latest?.let { findRow(it, id) }
+            val recent = mostRecentRow(scans, id)
+            val knownRow = latestRow ?: recent?.first
+            val present = latestRow != null
+            val status = if (present) {
+                when (val comparedStatus = compared[id]?.status) {
+                    null, "Baseline", "Seen" -> "Seen"
+                    else -> comparedStatus
+                }
+            } else {
+                PresenceStatus.NOT_SEEN
+            }
+            val name = displayName(device, latestRow, knownRow)
+            val kind = device.optString("icon").ifEmpty {
+                latestRow?.optString("kind").orEmpty().ifEmpty {
+                    knownRow?.optString("kind").orEmpty().ifEmpty { "Device" }
+                }
+            }
+            val ip = latestRow?.optString("ip").orEmpty().ifEmpty {
+                knownRow?.optString("ip").orEmpty()
+            }
+            val lastSeen = device.optLong("last", 0L).takeIf { it > 0L }
+                ?: recent?.second
+                ?: 0L
+            entries += WatchEntry(
+                deviceId = id,
+                name = name,
+                ip = ip,
+                kind = kind,
+                status = status,
+                present = present,
+                lastSeenAt = lastSeen
+            )
+        }
+        return entries.sortedWith(compareBy<WatchEntry> { it.name.lowercase() }.thenBy { it.deviceId })
+    }
+
+    /**
+     * Presence changes for watched devices between [latestIndex] and [previousIndex].
+     * A profile with no previous retained scan is the first-scan baseline and never alerts.
+     */
+    fun changes(profile: JSONObject, latestIndex: Int = 0, previousIndex: Int = 1): WatchChanges {
+        val scans = scanList(profile)
+        val latest = scans.getOrNull(latestIndex) ?: return WatchChanges(false, emptyList())
+        val previous = scans.getOrNull(previousIndex)
+        if (previous == null) return WatchChanges(true, emptyList())
+        val devices = profile.optJSONObject("devices") ?: return WatchChanges(false, emptyList())
+        val previousAt = previous.optLong("at", 0L)
+        val changes = mutableListOf<WatchChange>()
+        val keys = devices.keys()
+        while (keys.hasNext()) {
+            val device = devices.optJSONObject(keys.next()) ?: continue
+            if (!isWatched(device)) continue
+            val id = device.optString("id")
+            if (id.isEmpty()) continue
+            val latestRow = findRow(latest, id)
+            val previousRow = findRow(previous, id)
+            val kind = when {
+                latestRow != null && previousRow == null ->
+                    if (device.optLong("first", 0L) > previousAt) {
+                        WatchChangeKind.NEWLY_SEEN
+                    } else {
+                        WatchChangeKind.RETURNED
+                    }
+                latestRow == null && previousRow != null -> WatchChangeKind.MISSING
+                else -> null
+            } ?: continue
+            val name = displayName(device, latestRow, previousRow)
+            val ip = latestRow?.optString("ip").orEmpty().ifEmpty {
+                previousRow?.optString("ip").orEmpty()
+            }
+            changes += WatchChange(id, name, ip, kind)
+        }
+        return WatchChanges(
+            baseline = false,
+            changes = changes.sortedWith(
+                compareBy<WatchChange> { it.name.lowercase() }.thenBy { it.deviceId }
+            )
+        )
+    }
+
+    private fun scanList(profile: JSONObject): List<JSONObject> {
+        val scans = profile.optJSONArray("scans") ?: return emptyList()
+        return (0 until scans.length()).mapNotNull { scans.optJSONObject(it) }
+    }
+
+    private fun findRow(scan: JSONObject, deviceId: String): JSONObject? {
+        val rows = scan.optJSONArray("rows") ?: return null
+        for (position in 0 until rows.length()) {
+            val row = rows.optJSONObject(position) ?: continue
+            if (row.optString("id") == deviceId) return row
+        }
+        return null
+    }
+
+    /** Most recent retained row for [deviceId] and the timestamp of its scan. */
+    private fun mostRecentRow(scans: List<JSONObject>, deviceId: String): Pair<JSONObject, Long>? {
+        for (scan in scans) {
+            val row = findRow(scan, deviceId) ?: continue
+            return row to scan.optLong("at", 0L)
+        }
+        return null
+    }
+
+    private fun displayName(device: JSONObject, vararg rows: JSONObject?): String {
+        val label = device.optString("label").trim()
+        if (label.isNotEmpty()) return label
+        for (row in rows) {
+            val name = row?.optString("name").orEmpty().trim()
+            if (name.isNotEmpty()) return name
+        }
+        return "Device"
+    }
+}
+
+/** Result of pinning or unpinning one scan as a baseline. */
+data class PinResult(
+    val profile: JSONObject,
+    val changed: Boolean,
+    val error: String? = null
+) {
+    val ok: Boolean get() = error == null
+}
+
+/** One device in the latest scan that is absent from the pinned baseline. */
+data class UnexpectedDevice(
+    val id: String,
+    val name: String,
+    val ip: String,
+    val kind: String
+)
+
+data class UnexpectedDevices(
+    val baselineIndex: Int,
+    val baselineAt: Long,
+    val devices: List<UnexpectedDevice>
+) {
+    val hasBaseline: Boolean get() = baselineIndex >= 0
+    val count: Int get() = devices.size
+}
+
+/**
+ * Pinned baseline helpers. A pinned scan carries an optional `pinned: true`
+ * field, survives the normal scan cap while room remains, and older scans without
+ * the field behave exactly as unpinned.
+ */
+object Baseline {
+    const val KEY = "pinned"
+    const val MAX_PINNED = 5
+    const val NO_BASELINE = -1
+
+    fun isPinned(scan: JSONObject?): Boolean = scan != null && scan.optBoolean(KEY, false)
+
+    fun pinnedCount(profile: JSONObject): Int = scanList(profile).count { isPinned(it) }
+
+    /** Keeps all pinned scans plus the newest unpinned scans up to [max] total. */
+    fun retainScans(scans: List<JSONObject>, max: Int = Inventory.MAX_SCANS): List<JSONObject> {
+        val sorted = scans.sortedByDescending { it.optLong("at", 0L) }
+        val pinned = sorted.filter { isPinned(it) }
+        val unpinned = sorted.filterNot { isPinned(it) }
+        val room = (max - pinned.size).coerceAtLeast(0)
+        return (pinned + unpinned.take(room)).sortedByDescending { it.optLong("at", 0L) }
+    }
+
+    /** Returns a copy of [profile] with one scan pinned or unpinned; input is not mutated. */
+    fun setPinned(profile: JSONObject, scanIndex: Int, pinned: Boolean): PinResult {
+        val scans = scanList(profile)
+        if (scanIndex !in scans.indices) {
+            return PinResult(profile, false, "Scan not found.")
+        }
+        val current = scans[scanIndex]
+        if (pinned && !isPinned(current) && scans.count { isPinned(it) } >= MAX_PINNED) {
+            return PinResult(profile, false, "Unpin a baseline first (max $MAX_PINNED).")
+        }
+        val copy = JSONObject(profile.toString())
+        val target = copy.optJSONArray("scans")?.optJSONObject(scanIndex)
+            ?: return PinResult(profile, false, "Scan not found.")
+        if (pinned) target.put(KEY, true) else target.remove(KEY)
+        return PinResult(copy, true)
+    }
+
+    /**
+     * Default comparison index for the scan at [selectedIndex]: the newest pinned
+     * scan other than the selected one, or the next older retained scan.
+     */
+    fun defaultBaselineIndex(scans: List<JSONObject>, selectedIndex: Int = 0): Int {
+        if (selectedIndex !in scans.indices) return NO_BASELINE
+        val pinned = scans.indices.firstOrNull { it != selectedIndex && isPinned(scans[it]) }
+        if (pinned != null) return pinned
+        return if (selectedIndex + 1 in scans.indices) selectedIndex + 1 else NO_BASELINE
+    }
+
+    /** True when the default baseline for [selectedIndex] is a pinned scan. */
+    fun defaultBaselineIsPinned(scans: List<JSONObject>, selectedIndex: Int = 0): Boolean {
+        val index = defaultBaselineIndex(scans, selectedIndex)
+        return index in scans.indices && isPinned(scans[index])
+    }
+
+    /** Latest-scan devices absent from the newest pinned baseline. */
+    fun unexpectedDevices(profile: JSONObject, latestIndex: Int = 0): UnexpectedDevices {
+        val scans = scanList(profile)
+        val latest = scans.getOrNull(latestIndex)
+            ?: return UnexpectedDevices(NO_BASELINE, 0L, emptyList())
+        val pinnedIndex = scans.indexOfFirst { isPinned(it) }
+        if (pinnedIndex < 0) return UnexpectedDevices(NO_BASELINE, 0L, emptyList())
+        val pinned = scans[pinnedIndex]
+        val baselineIds = rowIds(pinned)
+        val devices = profile.optJSONObject("devices") ?: JSONObject()
+        val unexpected = rowObjects(latest)
+            .filter { row ->
+                val id = row.optString("id")
+                id.isNotEmpty() && id !in baselineIds
+            }
+            .map { row ->
+                val id = row.optString("id")
+                val device = devices.optJSONObject(id)
+                val label = device?.optString("label").orEmpty().trim()
+                UnexpectedDevice(
+                    id = id,
+                    name = label.ifEmpty { row.optString("name").trim().ifEmpty { "Device" } },
+                    ip = row.optString("ip"),
+                    kind = device?.optString("icon").orEmpty().ifEmpty {
+                        row.optString("kind").ifEmpty { "Device" }
+                    }
+                )
+            }
+        return UnexpectedDevices(pinnedIndex, pinned.optLong("at", 0L), unexpected)
+    }
+
+    private fun scanList(profile: JSONObject): List<JSONObject> {
+        val scans = profile.optJSONArray("scans") ?: return emptyList()
+        return (0 until scans.length()).mapNotNull { scans.optJSONObject(it) }
+    }
+
+    private fun rowObjects(scan: JSONObject): List<JSONObject> {
+        val rows = scan.optJSONArray("rows") ?: return emptyList()
+        return (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
+    }
+
+    private fun rowIds(scan: JSONObject): Set<String> =
+        rowObjects(scan).map { it.optString("id", "") }.filter { it.isNotEmpty() }.toSet()
 }

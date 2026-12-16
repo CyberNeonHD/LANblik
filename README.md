@@ -25,7 +25,13 @@ Device details include quick actions: copy the IP or MAC address, open the prese
 
 Device details also show an availability summary across retained scans, with a Presence history dialog listing each scan newest first as Seen, New, Returned or Not seen and noting IP changes. History is derived on demand from the existing 50 retained scans, so no storage format changes are needed; "Not seen" means the device was missed by that scan, not that it is powered off.
 
-Stored profiles are validated and normalized on load and save: missing legacy fields receive safe defaults, orphan scan rows keep a placeholder device entry, extra scans are trimmed to the existing 50-scan limit and non-monotonic timestamps are reordered. Unreadable profile rows are set aside in a quarantine table and reported non-destructively instead of blocking startup. Before an existing profile is overwritten, its previous body is saved in a one-generation local backup table, and Restore previous version swaps it back atomically after confirmation (the current version is backed up first). Legacy v0.1.x profiles still load and compare unchanged.
+Devices can be marked as watched from the detail header star or the edit dialog. The Overview watchlist shows each watched device with its name, IP, present/absent badge and last seen time, tapping opens device details, and the Devices filter gains a Watched option. After a saved scan, a non-blocking Overview banner summarises watched devices that went missing, returned or were newly seen; the first scan is treated as a baseline and produces no alerts. Alerts are in-app only, with no background scanning, notifications or new permissions, and rely on the existing manual scans. The optional `watch` flag is additive, defaults to false for older profiles, and watched devices without other user data survive the 50-scan retention cleanup until unwatched.
+
+A scan in History can be pinned as a known-good baseline with Pin/Unpin. Up to five scans can be pinned; pinned scans survive the 50-scan cap while the newest unpinned scans fill the remaining slots, and a device that appears only in a pinned scan is kept by cleanup. Overview shows an unexpected-device count and names relative to the newest pinned baseline (or a clear no-baseline state), and Overview/Devices default comparisons use the pinned scan when one is present while History still allows choosing another comparison. Unexpected devices are calculated directly against the baseline without a per-device ignore list. The `pinned` field is additive and optional, so legacy scans behave as unpinned; unpinning restores normal eviction and index mapping.
+
+Device details also offer an on-demand Port inspector. Tapping Inspect open ports checks a curated list of common TCP ports on that single IPv4 device only, through the active Wi-Fi network, using bounded concurrency, short connect timeouts and cancellation on dialog dismiss or Activity stop. Results are grouped as Open, Closed and Filtered with service labels for known ports and show a last-inspected timestamp; results are saved as an optional `portInspection` object with the timestamp and open ports, and older profiles load without one. Routine scans never probe these ports and existing sweep behaviour is unchanged. Probing performs TCP connect checks only: it is best-effort, IPv4-only, does not grab banners or tunnel credentials/TLS, is not a security audit, and adds no permissions or dependencies.
+
+Stored profiles are validated and normalized on load and save: missing legacy fields receive safe defaults, orphan scan rows keep a placeholder device entry, extra scans are trimmed to the existing 50-scan limit and non-monotonic timestamps are reordered. Pinned scans are retained among the 50 scans. Unreadable profile rows are set aside in a quarantine table and reported non-destructively instead of blocking startup. Before an existing profile is overwritten, its previous body is saved in a one-generation local backup table, and Restore previous version swaps it back atomically after confirmation (the current version is backed up first). Legacy v0.1.x profiles still load and compare unchanged.
 
 The profiles menu can export the selected profile or all profiles as a versioned JSON backup, export the latest scan as RFC 4180-safe CSV, and import a JSON backup as new profiles. Imports are validated completely before any database write, capped at 10 MB with schema version 1 only, never overwrite existing profiles, regenerate colliding profile IDs and rename name collisions with an imported suffix. Export and import use the Android Storage Access Framework with no storage permissions. Files are plain text and include names, labels, notes, IPs and MACs; there is no encryption or cloud sync.
 
@@ -57,11 +63,14 @@ The delivered APK was built with build-sdk.ps1 using the offline SDK tools, Kotl
 - mDNS TXT and UPnP description parsing, local-only fetch policy and metadata merge/backward compatibility
 - MAC validation, Wake-on-LAN magic-packet bytes and subnet broadcast derivation
 - presence timeline statuses, availability summary, IP changes, rename and empty/malformed history
+- watchlist toggling, legacy defaults, present/absent entries, retention cleanup, presence-change kinds and summaries, first-scan baseline and zero-watch states
+- pinned-baseline pin/unpin, soft cap, scan retention, device retention, comparison index mapping, unpin eviction, pinned comparison statuses and unexpected-device calculation
+- port catalog labels, IPv4 validation, status classification, row/summary formatting, grouped results, JSON save/parse/merge and old-profile compatibility
 - profile validation/normalization, orphan rows, scan limits, timestamp ordering and legacy compatibility
 - backup policy, restore planning, JSON envelope parse/serialize, import ID/name collision handling and CSV escaping
 - snapshot default redaction, opt-in IP/MAC, empty/no-scan states, line formatting and length cap
 
-The suite uses `Inventory.kt`, `DnsPacket.kt`, `Vendor.kt`, `Diagnostics.kt`, `DeviceIdentity.kt`, `UpnpPolicy.kt`, `WakeOnLan.kt`, `ProfileSafety.kt`, `ProfileBackups.kt`, `BackupFiles.kt` and `DeviceSnapshot.kt`, so compile those files together, with an `org.json` library on the classpath (`org.json:json:20250517`), and run the `be.lanblik.app.InventoryCheckKt` main class:
+The suite uses `Inventory.kt`, `DnsPacket.kt`, `Vendor.kt`, `Diagnostics.kt`, `DeviceIdentity.kt`, `UpnpPolicy.kt`, `WakeOnLan.kt`, `ProfileSafety.kt`, `ProfileBackups.kt`, `BackupFiles.kt`, `DeviceSnapshot.kt` and `PortInspector.kt`, so compile those files together, with an `org.json` library on the classpath (`org.json:json:20250517`), and run the `be.lanblik.app.InventoryCheckKt` main class:
 
 Example:
 ```sh
@@ -77,7 +86,8 @@ kotlinc -jvm-target 17 -include-runtime -classpath json-20250517.jar \
   app/src/main/java/be/lanblik/app/ProfileSafety.kt \
   app/src/main/java/be/lanblik/app/ProfileBackups.kt \
   app/src/main/java/be/lanblik/app/BackupFiles.kt \
-  app/src/main/java/be/lanblik/app/DeviceSnapshot.kt
+  app/src/main/java/be/lanblik/app/DeviceSnapshot.kt \
+  app/src/main/java/be/lanblik/app/PortInspector.kt
 
 java -cp "test.jar:json-20250517.jar" be.lanblik.app.InventoryCheckKt
 ```
