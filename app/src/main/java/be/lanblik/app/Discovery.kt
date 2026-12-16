@@ -46,7 +46,7 @@ class Discovery(
     private var lastFailure: String? = null
 
     private val mdns = MdnsProbe(app, network, handler)
-    private val ssdp = SsdpProbe(network, handler)
+    private val ssdp = SsdpProbe(app, network, handler)
     private val deadline = Runnable { finish(null) }
 
     private val sweepListener = object : SweepListener {

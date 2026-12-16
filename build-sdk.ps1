@@ -16,7 +16,7 @@ $out="build\sdk-"+[guid]::NewGuid().ToString("N")
 New-Item -ItemType Directory -Force "$out\classes", "$out\dex", "build\apk" | Out-Null
 (Get-Content "$src\AndroidManifest.xml" -Raw).Replace('<manifest xmlns','<manifest package="be.lanblik.app" xmlns') | Set-Content -LiteralPath "$out\manifest.xml" -Encoding utf8
 aapt2 compile --dir "$src\res" -o "$out\res.zip";Check-Result
-aapt2 link -I "$jar" --manifest "$out\manifest.xml" --min-sdk-version 33 --target-sdk-version 36 --version-code 6 --version-name 0.1.5 -o "$out\base.apk" "$out\res.zip";Check-Result
+aapt2 link -I "$jar" --manifest "$out\manifest.xml" --min-sdk-version 33 --target-sdk-version 36 --version-code 7 --version-name 0.1.6 -o "$out\base.apk" "$out\res.zip";Check-Result
 $compiler=Join-Path $env:ProgramFiles "Android\Android Studio\plugins\Kotlin\kotlinc"
 & "$compiler\bin\kotlinc.bat" -jvm-target 17 -classpath "$jar" -d "$out\classes" (Get-ChildItem "$src\java" -Recurse -Filter *.kt).FullName
 Check-Result
@@ -24,7 +24,7 @@ jar cf "$out\code.jar" -C "$out\classes" .;Check-Result
 d8.bat --min-api 33 --lib "$jar" --output "$out\dex" "$out\code.jar" "$compiler\lib\kotlin-stdlib.jar";Check-Result
 jar uf "$out\base.apk" -C "$out\dex" classes.dex;Check-Result
 zipalign -f 4 "$out\base.apk" "$out\aligned.apk";Check-Result
-$apk='build\apk\LANblik-0.1.5.apk'
+$apk='build\apk\LANblik-0.1.6.apk'
 apksigner.bat sign --ks "$env:USERPROFILE\.android\debug.keystore" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --v4-signing-enabled false --out $apk "$out\aligned.apk";Check-Result
 apksigner.bat verify --verbose $apk;Check-Result
 aapt dump badging $apk | Select-Object -First 17

@@ -120,8 +120,22 @@ internal class MdnsProbe(
                     val name = target.serviceName
                     val ip = ipOf(serviceInfo)
                     if (ip.isNotEmpty()) {
-                        announcements[serviceKey(type, name)] =
-                            Announcement(name, type, ip, source = "mDNS", identity = name)
+                        val identity = runCatching {
+                            TxtMetadata.parse(serviceInfo.attributes)
+                        }.getOrDefault(DeviceIdentity())
+                        announcements[serviceKey(type, name)] = Announcement(
+                            name = name,
+                            type = type,
+                            ip = ip,
+                            source = "mDNS",
+                            identity = name,
+                            manufacturer = identity.manufacturer,
+                            model = identity.model,
+                            modelNumber = identity.modelNumber,
+                            serial = identity.serial,
+                            firmware = identity.firmware,
+                            presentationUrl = identity.presentationUrl
+                        )
                     }
                 }
                 resolveDone()

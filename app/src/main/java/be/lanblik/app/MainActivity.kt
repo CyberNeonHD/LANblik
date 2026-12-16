@@ -3,6 +3,9 @@ package be.lanblik.app
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -15,6 +18,7 @@ import android.graphics.drawable.RippleDrawable
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.Uri
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Bundle
@@ -36,9 +40,11 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
+import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.text.DateFormat
+import java.util.Collections
 import java.util.Date
 import java.util.UUID
 
@@ -79,6 +85,7 @@ class MainActivity : Activity() {
     private var lastAnnounceAt = 0L
     private val probeRowViews = mutableMapOf<String, ProbeRowViews>()
     private var sweepCounterView: TextView? = null
+    private val wakeSockets = Collections.synchronizedSet(mutableSetOf<DatagramSocket>())
 
     private data class LiveProbe(val phase: String, val count: Int = 0, val reason: String = "")
 
@@ -174,6 +181,8 @@ class MainActivity : Activity() {
         visible = false
         handler.removeCallbacks(refresh)
         scan?.cancel()
+        val copy = synchronized(wakeSockets) { wakeSockets.toList() }
+        copy.forEach { runCatching { it.close() } }
         super.onStop()
     }
 
@@ -965,6 +974,9 @@ class MainActivity : Activity() {
         val advertised = row.optString("name")
         val ip = row.optString("ip")
         val kind = device.optString("icon").ifEmpty { row.optString("kind") }
+        val mac = WakeOnLan.normalizeMac(device.optString("mac")).orEmpty()
+        val identity = DeviceIdentity.fromJson(device).fillMissing(DeviceIdentity.fromJson(row))
+        val timeline = deviceTimeline(profileJson, id)
 
         val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
         view.addView(detailHeader(name, ip, kind, result.status))
@@ -1009,10 +1021,118 @@ class MainActivity : Activity() {
         detailRow(card, "Services", services.joinToString(", ").replace("\"", "").ifEmpty { "—" })
         detailRow(card, "First seen", stamp(device.getLong("first")))
         detailRow(card, "Last seen", stamp(device.getLong("last")))
+        detailRow(card, "Availability", timeline.availabilityText())
         if (result.previousIp.isNotEmpty()) detailRow(card, "Previous IP", result.previousIp)
+        detailRow(card, "MAC", mac.ifEmpty { "Not known — add in Edit" })
 
         val note = device.optString("note")
         if (note.isNotEmpty()) detailRow(card, "Notes", note)
+
+        val identityCard = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+        }
+        view.addView(identityCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        identityCard.addView(TextView(this).apply {
+            text = "Device identity"
+            textSize = 15f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+            setPadding(0, dp(2), 0, dp(4))
+        })
+        if (identity.isEmpty) {
+            identityCard.addView(TextView(this).apply {
+                text = "No manufacturer or model advertised — some devices share nothing."
+                textSize = 13f
+                setTextColor(muted)
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setPadding(0, 0, 0, dp(4))
+            })
+        } else {
+            if (identity.manufacturer.isNotEmpty()) detailRow(identityCard, "Manufacturer", identity.manufacturer)
+            if (identity.model.isNotEmpty()) detailRow(identityCard, "Model", identity.model)
+            if (identity.modelNumber.isNotEmpty()) detailRow(identityCard, "Model number", identity.modelNumber)
+            if (identity.serial.isNotEmpty()) detailRow(identityCard, "Serial", identity.serial)
+            if (identity.firmware.isNotEmpty()) detailRow(identityCard, "Firmware/software", identity.firmware)
+            if (identity.presentationUrl.isNotEmpty()) {
+                val urlView = detailRow(identityCard, "Presentation URL", identity.presentationUrl)
+                urlView.maxLines = 1
+                urlView.ellipsize = TextUtils.TruncateAt.END
+                urlView.minimumHeight = dp(48)
+                urlView.gravity = Gravity.CENTER_VERTICAL
+                urlView.isClickable = true
+                urlView.isFocusable = true
+                urlView.contentDescription = "Presentation URL, ${identity.presentationUrl}"
+                urlView.setOnClickListener { openWebInterface(ip, identity.presentationUrl) }
+            }
+        }
+
+        val historyButton = button(view, "View history") {
+            showHistory(profileJson, id, name)
+        }
+        historyButton.contentDescription = "View presence history for $name"
+
+        label(view, "Quick actions", 13, green, bold = true).apply {
+            setPadding(0, dp(12), 0, dp(4))
+        }
+        val canCopyIp = ip.isNotEmpty()
+        val canUseMac = mac.isNotEmpty()
+        val canOpenWeb = identity.presentationUrl.isNotEmpty() || canCopyIp
+        val grid = column()
+        view.addView(grid, LinearLayout.LayoutParams(-1, -2))
+        val firstRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val secondRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        grid.addView(firstRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        grid.addView(secondRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+
+        dialogButton(
+            firstRow,
+            "Copy IP",
+            accent = false,
+            enabled = canCopyIp,
+            description = if (canCopyIp) "Copy IP address" else "Copy IP, unavailable (no IP address)"
+        ) { copyText("IP address", ip, "IP copied.") }
+        dialogButton(
+            firstRow,
+            "Copy MAC",
+            accent = false,
+            enabled = canUseMac,
+            description = if (canUseMac) "Copy MAC address" else "Copy MAC, unavailable (no valid MAC)"
+        ) { copyText("MAC address", mac, "MAC copied.") }
+        dialogButton(
+            secondRow,
+            "Open web",
+            accent = false,
+            enabled = canOpenWeb,
+            description = if (canOpenWeb) "Open web interface" else "Open web, unavailable (no web address)"
+        ) { openWebInterface(ip, identity.presentationUrl) }
+        dialogButton(
+            secondRow,
+            "Wake on LAN",
+            accent = false,
+            enabled = canUseMac,
+            description = if (canUseMac) {
+                "Send Wake-on-LAN packet to $mac"
+            } else {
+                "Wake on LAN, unavailable (no valid MAC)"
+            }
+        ) { sendWake(mac) }
+
+        val helperText = buildList {
+            if (!canCopyIp) add("No IP address to copy.")
+            if (!canUseMac) add("Add a MAC in Edit to enable Wake on LAN.")
+            if (!canOpenWeb) add("No presentation URL or IP for Open web.")
+        }.joinToString(" ")
+        if (helperText.isNotEmpty()) {
+            view.addView(TextView(this).apply {
+                text = helperText
+                textSize = 13f
+                setTextColor(muted)
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setPadding(0, dp(6), 0, 0)
+            })
+        }
 
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
@@ -1023,8 +1143,210 @@ class MainActivity : Activity() {
         }
         dialogButton(actions, "Close", accent = false) { dialog.dismiss() }
 
-        dialog = AlertDialog.Builder(this).setView(view).create()
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
         styleDialog(dialog)
+    }
+
+    private fun showHistory(profileJson: JSONObject, deviceId: String, deviceName: String) {
+        val timeline = deviceTimeline(profileJson, deviceId)
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        view.addView(TextView(this).apply {
+            text = "Presence history"
+            textSize = 22f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+        })
+        view.addView(TextView(this).apply {
+            text = deviceName
+            textSize = 13f
+            setTextColor(muted)
+            setPadding(0, dp(3), 0, 0)
+        })
+
+        if (timeline.totalScans == 0) {
+            view.addView(TextView(this).apply {
+                text = "No history yet — run a scan first."
+                textSize = 13f
+                setTextColor(muted)
+                setPadding(0, dp(14), 0, dp(6))
+            })
+        } else {
+            val (badgeColor, badgeTextColor) = statusPalette(timeline.availabilityStatus())
+            val summaryCard = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = panel(cardTint, 16)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            view.addView(summaryCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+            summaryCard.addView(badge("${timeline.availability}%", badgeColor, badgeTextColor))
+            val first = timeline.firstSeenAt?.let { stamp(it) } ?: "—"
+            val last = timeline.lastSeenAt?.let { stamp(it) } ?: "—"
+            val summary = TextView(this).apply {
+                text = "Seen ${timeline.seenScans} of ${timeline.totalScans} scans · " +
+                    "${timeline.availability}% · $first → $last"
+                textSize = 13f
+                setTextColor(ink)
+                setLineSpacing(dp(2).toFloat(), 1f)
+                setPadding(dp(10), 0, 0, 0)
+            }
+            summaryCard.addView(summary, LinearLayout.LayoutParams(0, -2, 1f))
+
+            if (timeline.hasMissedScans) {
+                view.addView(TextView(this).apply {
+                    text = "Not seen means missed by this scan, not proof the device is off."
+                    textSize = 13f
+                    setTextColor(muted)
+                    setLineSpacing(dp(2).toFloat(), 1f)
+                    setPadding(0, dp(10), 0, 0)
+                })
+            }
+            if (timeline.singleScan) {
+                view.addView(TextView(this).apply {
+                    text = "Only one scan retained — the timeline appears after the next scan."
+                    textSize = 13f
+                    setTextColor(muted)
+                    setLineSpacing(dp(2).toFloat(), 1f)
+                    setPadding(0, dp(8), 0, 0)
+                })
+            }
+
+            val list = column()
+            view.addView(list, LinearLayout.LayoutParams(-1, -2))
+            for (entry in timeline.entries) {
+                val (statusColor, statusTextColor) = statusPalette(entry.status)
+                val whenText = stamp(entry.at)
+                val ipText = entry.ip.ifEmpty { "—" }
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    background = panel(cardTint, 14)
+                    isFocusable = true
+                }
+                row.addView(badge(entry.status, statusColor, statusTextColor))
+                val texts = column().apply { setPadding(dp(10), 0, 0, 0) }
+                texts.addView(TextView(this).apply {
+                    text = whenText
+                    textSize = 13f
+                    setTextColor(muted)
+                })
+                texts.addView(TextView(this).apply {
+                    text = ipText
+                    textSize = 14f
+                    setTextColor(if (entry.present) ink else muted)
+                    setPadding(0, dp(2), 0, 0)
+                })
+                if (entry.previousIp.isNotEmpty()) {
+                    texts.addView(TextView(this).apply {
+                        text = "was ${entry.previousIp}"
+                        textSize = 13f
+                        setTextColor(muted)
+                        setPadding(0, dp(2), 0, 0)
+                    })
+                }
+                row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+                val description = buildString {
+                    append(entry.status)
+                    append(", ")
+                    append(whenText)
+                    append(", ")
+                    append(if (entry.ip.isEmpty()) "no address" else entry.ip)
+                    if (entry.previousIp.isNotEmpty()) {
+                        append(", was ")
+                        append(entry.previousIp)
+                    }
+                }
+                row.contentDescription = description
+                list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            }
+        }
+
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        dialogButton(actions, "Close", accent = true) { dialog.dismiss() }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
+    }
+
+    private fun copyText(label: String, value: String, success: String) {
+        if (value.isEmpty()) {
+            notice("Could not copy — try again.")
+            return
+        }
+        try {
+            val manager = getSystemService(ClipboardManager::class.java)
+            if (manager == null) {
+                notice("Could not copy — try again.")
+                return
+            }
+            manager.setPrimaryClip(ClipData.newPlainText(label, value))
+            notice(success)
+        } catch (e: Exception) {
+            notice("Could not copy — try again.")
+        }
+    }
+
+    private fun openWebInterface(ip: String, presentationUrl: String) {
+        val target = presentationUrl.ifEmpty {
+            when {
+                ip.isEmpty() -> ""
+                ip.contains(':') && !ip.startsWith("[") -> "http://[$ip]"
+                else -> "http://$ip"
+            }
+        }
+        if (target.isEmpty()) {
+            notice("No web address available.")
+            return
+        }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+        } catch (e: ActivityNotFoundException) {
+            notice("No browser available.")
+        } catch (e: Exception) {
+            notice("No browser available.")
+        }
+    }
+
+    private fun sendWake(mac: String) {
+        val packet = WakeOnLan.magicPacket(mac)
+        if (packet == null) {
+            notice("Enter a valid MAC like AA:BB:CC:DD:EE:FF.")
+            return
+        }
+        val current = readRadio()
+        val network = current.network
+        if (network == null || !visible) {
+            notice("Could not send — check Wi-Fi connection.")
+            return
+        }
+        val link = connectivity.getLinkProperties(network)
+        Thread({
+            val sent = WakeSender.send(
+                packet,
+                network,
+                link,
+                onOpen = { socket -> wakeSockets += socket },
+                onClose = { socket -> wakeSockets -= socket }
+            )
+            handler.post {
+                if (!visible) return@post
+                notice(
+                    if (sent) {
+                        "Wake packet sent — delivery is not confirmable."
+                    } else {
+                        "Could not send — check Wi-Fi connection."
+                    }
+                )
+            }
+        }, "lanblik-wol").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     private fun detailHeader(name: String, ip: String, kind: String, status: String): LinearLayout {
@@ -1120,15 +1442,38 @@ class MainActivity : Activity() {
         }
         view.addView(note, LinearLayout.LayoutParams(-1, -2))
 
+        caption("MAC address")
+        val mac = EditText(this).apply {
+            hint = "AA:BB:CC:DD:EE:FF"
+            setText(device.optString("mac"))
+            setTextSize(15f)
+            setSingleLine()
+        }
+        view.addView(mac, LinearLayout.LayoutParams(-1, -2))
+
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
         lateinit var dialog: AlertDialog
         dialogButton(actions, "Cancel", accent = false) { dialog.dismiss() }
         dialogButton(actions, "Save", accent = true) {
+            val rawMac = mac.text.toString().trim()
+            val normalized = if (rawMac.isEmpty()) "" else WakeOnLan.normalizeMac(rawMac)
+            if (normalized == null) {
+                notice("Enter a valid MAC like AA:BB:CC:DD:EE:FF.")
+                return@dialogButton
+            }
             device
                 .put("label", name.text.toString().trim().take(60))
                 .put("note", note.text.toString().trim().take(300))
                 .put("icon", if (type.selectedItemPosition == 0) "" else type.selectedItem.toString())
+            if (normalized.isEmpty()) {
+                device.remove("mac")
+                device.remove("vendor")
+            } else {
+                device.put("mac", normalized)
+                val vendor = Vendor.vendorOf(normalized)
+                if (vendor != null) device.put("vendor", vendor) else device.remove("vendor")
+            }
             if (persist(updated)) {
                 dialog.dismiss()
                 render()
@@ -1263,7 +1608,7 @@ class MainActivity : Activity() {
         return view
     }
 
-    private fun button(parent: LinearLayout, title: String, accent: Boolean = false, action: () -> Unit) {
+    private fun button(parent: LinearLayout, title: String, accent: Boolean = false, action: () -> Unit): TextView {
         val view = TextView(this).apply {
             text = title
             textSize = 15f
@@ -1282,6 +1627,7 @@ class MainActivity : Activity() {
             setOnClickListener { action() }
         }
         parent.addView(view, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+        return view
     }
 
     private fun statusPalette(status: String): Pair<Int, Int> = when (status) {
@@ -1368,7 +1714,14 @@ class MainActivity : Activity() {
             background = panel(backgroundColor, 20)
         }
 
-    private fun dialogButton(parent: LinearLayout, title: String, accent: Boolean, action: () -> Unit) {
+    private fun dialogButton(
+        parent: LinearLayout,
+        title: String,
+        accent: Boolean,
+        enabled: Boolean = true,
+        description: String? = null,
+        action: () -> Unit
+    ): TextView {
         val view = TextView(this).apply {
             text = title
             textSize = 15f
@@ -1380,14 +1733,18 @@ class MainActivity : Activity() {
                 pill(if (accent) lime else Color.WHITE),
                 null
             )
-            isClickable = true
+            isEnabled = enabled
+            isClickable = enabled
             isFocusable = true
+            alpha = if (enabled) 1f else 0.45f
             minimumHeight = dp(48)
-            setOnClickListener { action() }
+            contentDescription = description ?: title
+            if (enabled) setOnClickListener { action() }
         }
         parent.addView(view, LinearLayout.LayoutParams(0, -2, 1f).apply {
             if (parent.childCount > 0) leftMargin = dp(8)
         })
+        return view
     }
 
     private fun styleDialog(dialog: AlertDialog) {
@@ -1403,7 +1760,7 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
-    private fun detailRow(parent: LinearLayout, key: String, value: String) {
+    private fun detailRow(parent: LinearLayout, key: String, value: String): TextView {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(7), 0, dp(7))
@@ -1414,13 +1771,15 @@ class MainActivity : Activity() {
             setTextColor(green)
             setTypeface(null, Typeface.BOLD)
         }, LinearLayout.LayoutParams(dp(108), -2))
-        row.addView(TextView(this).apply {
+        val valueView = TextView(this).apply {
             text = value
             textSize = 14f
             setTextColor(ink)
             setLineSpacing(dp(2).toFloat(), 1f)
-        }, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        row.addView(valueView, LinearLayout.LayoutParams(0, -2, 1f))
         parent.addView(row)
+        return valueView
     }
 
     private fun persist(updated: JSONObject): Boolean = try {
