@@ -61,9 +61,9 @@ object Evidence {
     }
 
     fun description(evidence: String): String = when (evidence) {
-        CONFIRMED -> "Confirmed — a live service answered recently."
-        UNCONFIRMED -> "Unconfirmed — not directly confirmed."
-        else -> "Unknown — recorded by an older version."
+        CONFIRMED -> "Confirmed: a live service answered recently."
+        UNCONFIRMED -> "Unconfirmed: not directly confirmed."
+        else -> "Unknown: recorded by an older version."
     }
 }
 

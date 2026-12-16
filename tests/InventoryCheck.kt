@@ -75,14 +75,14 @@ fun main() {
     )
     check(doneMdns.summary() == "Done · 3 found · 4.1s")
     check(doneSweep.summary() == "Done · 5 reachable · 6.2s")
-    check(skippedDns.summary() == "Skipped — no IPv4 on this Wi-Fi")
+    check(skippedDns.summary() == "Skipped: no IPv4 on this Wi-Fi")
     val errorProbe = ProbeResult(
         Probe.SSDP,
         ProbePhase.SKIPPED,
         error = "UPnP search is unavailable.",
         reason = SkipReason.PROBE_ERROR
     )
-    check(errorProbe.summary() == "Skipped — probe error · UPnP search is unavailable.")
+    check(errorProbe.summary() == "Skipped: probe error · UPnP search is unavailable.")
 
     val cleanDiagnostics = ScanDiagnostics(
         probes = listOf(doneMdns, doneSsdp, doneSweep, ProbeResult(Probe.DNS, ProbePhase.DONE, count = 2, durationMs = 2300)),
@@ -181,9 +181,9 @@ fun main() {
     check(Evidence.ofRow(JSONObject("""{"id":"d1"}""")) == Evidence.UNKNOWN)
     val legacyRow = oldScan.getJSONArray("rows").getJSONObject(0)
     check(Evidence.ofRow(legacyRow) == Evidence.UNKNOWN)
-    check(Evidence.description(Evidence.CONFIRMED) == "Confirmed — a live service answered recently.")
-    check(Evidence.description(Evidence.UNCONFIRMED) == "Unconfirmed — not directly confirmed.")
-    check(Evidence.description(Evidence.UNKNOWN) == "Unknown — recorded by an older version.")
+    check(Evidence.description(Evidence.CONFIRMED) == "Confirmed: a live service answered recently.")
+    check(Evidence.description(Evidence.UNCONFIRMED) == "Unconfirmed: not directly confirmed.")
+    check(Evidence.description(Evidence.UNKNOWN) == "Unknown: recorded by an older version.")
 
     val evidenceProfile = Inventory.create("evidence", "Evidence")
     val dnsOnly = Announcement("Laptop", "_host._tcp.", "192.0.2.20", source = "Router DNS", identity = "ip/192.0.2.20")
@@ -230,10 +230,10 @@ fun main() {
     check(doneMdns.copy(durationMs = 6199).summary() == "Done · 3 found · 6.2s")
     check(doneMdns.copy(durationMs = 6101).summary() == "Done · 3 found · 6.1s")
     // Errors are hidden for cancel/Wi-Fi-change/no-IPv4 skips and truncated to 80 chars otherwise.
-    check(ProbeResult(Probe.SWEEP, ProbePhase.SKIPPED, error = "Scan cancelled. Your history is unchanged.", reason = SkipReason.CANCELLED).summary() == "Skipped — cancelled")
-    check(ProbeResult(Probe.SWEEP, ProbePhase.SKIPPED, error = "Wi-Fi changed. No scan saved.", reason = SkipReason.WIFI_CHANGED).summary() == "Skipped — Wi-Fi changed")
-    check(errorProbe.copy(error = "E".repeat(100)).summary() == "Skipped — probe error · " + "E".repeat(80))
-    check(errorProbe.copy(error = "").summary() == "Skipped — probe error")
+    check(ProbeResult(Probe.SWEEP, ProbePhase.SKIPPED, error = "Scan cancelled. Your history is unchanged.", reason = SkipReason.CANCELLED).summary() == "Skipped: cancelled")
+    check(ProbeResult(Probe.SWEEP, ProbePhase.SKIPPED, error = "Wi-Fi changed. No scan saved.", reason = SkipReason.WIFI_CHANGED).summary() == "Skipped: Wi-Fi changed")
+    check(errorProbe.copy(error = "E".repeat(100)).summary() == "Skipped: probe error · " + "E".repeat(80))
+    check(errorProbe.copy(error = "").summary() == "Skipped: probe error")
 
     // Warning combinations and ordering.
     check(cleanDiagnostics.copy(captivePortal = true, hasIpv4 = false).warnings(3) ==
@@ -923,7 +923,7 @@ fun main() {
     val redacted = DeviceSnapshot.build(snapshotProfile, 0, 1, SnapshotOptions(), "Today")
     check(redacted.hasDevices && redacted.deviceCount == 1 && redacted.hasScan)
     check(redacted.text.startsWith("LANblik snapshot\nProfile: Home Network\nScan: Today\n"))
-    check(redacted.text.contains("1. Study Printer — Printer — Baseline"))
+    check(redacted.text.contains("1. Study Printer - Printer - Baseline"))
     check(redacted.text.contains("   Vendor: Cisco Systems, Inc"))
     check(redacted.text.contains("IP hidden") && redacted.text.contains("MAC hidden"))
     check(!redacted.text.contains("192.0.2.55") && !redacted.text.contains("00:00:0C:AA:BB:CC"))
@@ -937,7 +937,7 @@ fun main() {
     check(withBoth.text.contains("192.0.2.55") && withBoth.text.contains("00:00:0C:AA:BB:CC"))
     val noScan = DeviceSnapshot.build(Inventory.create("none", "None"), 0, 1, SnapshotOptions(), "")
     check(!noScan.hasDevices && !noScan.hasScan)
-    check(noScan.text.contains("No devices to share yet — run a scan first."))
+    check(noScan.text.contains("No devices to share yet. Run a scan first."))
     val zeroScan = DeviceSnapshot.build(
         Inventory.append(Inventory.create("zero", "Zero"), emptyList(), 5, null, null),
         0, 1, SnapshotOptions(), "Today"
@@ -947,7 +947,7 @@ fun main() {
         """{"id":"snap2","name":"Snap","sequence":1,"devices":{"d1":{"id":"d1","first":1,"last":1,"keys":[],"label":"Bad\nName","icon":"","note":""}},"scans":[{"at":1,"rows":[{"id":"d1","name":"x","ip":"","kind":"Device","types":[],"sources":[]}]}]}"""
     )
     val cleanLine = DeviceSnapshot.build(singleLineName, 0, 1, SnapshotOptions(), "Now")
-    check(cleanLine.text.contains("1. Bad Name — Device — Baseline"))
+    check(cleanLine.text.contains("1. Bad Name - Device - Baseline"))
     val bigDevices = JSONObject()
     val bigRows = JSONArray()
     for (i in 0 until 300) {
@@ -1299,8 +1299,8 @@ fun main() {
 
     check(PortInspector.rowTitle(22) == "22 · SSH")
     check(PortInspector.rowTitle(9999) == "9999")
-    check(PortInspector.formatRow(80, PortStatus.OPEN) == "80 · HTTP web UI — Open")
-    check(PortInspector.formatRow(9999, PortStatus.CLOSED) == "9999 — Closed")
+    check(PortInspector.formatRow(80, PortStatus.OPEN) == "80 · HTTP web UI: Open")
+    check(PortInspector.formatRow(9999, PortStatus.CLOSED) == "9999: Closed")
     check(PortInspector.contentDescription(80, PortStatus.OPEN) == "Port 80 HTTP web UI, open")
     check(PortInspector.contentDescription(9999, PortStatus.FILTERED) == "Port 9999, filtered")
     val portResults = listOf(
@@ -1804,6 +1804,10 @@ fun main() {
     check(aboutVerified.commit == "abc1234" && aboutVerified.timestamp == "2026-12-16T12:00:00Z")
     check(aboutVerified.installedSignature == expectedQa && aboutVerified.expectedSignature == expectedQa)
     check(aboutVerified.status == SigningStatus.VERIFIED)
+    check(BuildInfo.MAKER_NAME == "Kobibyte")
+    check(BuildInfo.MAKER_CREDIT == "Made by Kobibyte")
+    check(BuildInfo.MAKER_CREDIT_DESCRIPTION == "LANblik is made by Kobibyte")
+    check(aboutVerified.makerCredit == BuildInfo.MAKER_CREDIT)
     check(BuildInfo.statusDescription(SigningStatus.VERIFIED).contains("matches"))
     val aboutFallback = BuildInfo.about("", null, "", null, null, "")
     check(aboutFallback.versionName == BuildInfo.UNAVAILABLE)
@@ -1812,6 +1816,7 @@ fun main() {
     check(aboutFallback.installedSignature == BuildInfo.UNAVAILABLE)
     check(aboutFallback.expectedSignature == BuildInfo.NOT_CONFIGURED)
     check(aboutFallback.status == SigningStatus.UNCONFIGURED)
+    check(aboutFallback.makerCredit == BuildInfo.MAKER_CREDIT)
     val aboutMismatch = BuildInfo.about(
         "0.1.7",
         8L,

@@ -1,4 +1,6 @@
-# LANblik 0.1.7
+# LANblik 0.2.0 (release candidate)
+
+LANblik is made by Kobibyte.
 
 LANblik is a free, open-source network inventory app for Android 13+. It scans your Wi-Fi with mDNS, UPnP, a TCP sweep and router DNS, then saves each scan so you can see which devices appeared, returned or disappeared over time. Everything is stored locally on your phone.
 
