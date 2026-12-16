@@ -129,7 +129,7 @@ object HttpBody {
             if (size < 0) return null
             position = lineEnd + 2
             if (size == 0) return out.toByteArray()
-            if (position + size > data.size) return null
+            if (size > data.size - position) return null
             out.write(data, position, size)
             position += size
             if (position + 1 < data.size &&

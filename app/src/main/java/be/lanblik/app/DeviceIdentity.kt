@@ -130,7 +130,7 @@ object TxtMetadata {
             if (key.isEmpty()) continue
             val bytes = if (rawValue.size > MAX_BYTES) rawValue.copyOf(MAX_BYTES) else rawValue
             val text = runCatching { String(bytes, Charsets.UTF_8) }.getOrDefault("")
-            val clean = DeviceIdentity.sanitize(text)
+            val clean = DeviceIdentity.sanitize(text, MAX_BYTES)
             if (clean.isNotEmpty()) values[key] = clean
         }
         fun first(vararg keys: String): String = keys.firstNotNullOfOrNull { values[it] }.orEmpty()
@@ -198,7 +198,12 @@ object UpnpDescription {
 
             override fun endElement(uri: String?, localName: String?, qName: String?) {
                 if (deviceDepth > 0 && depth == deviceDepth + 1 && activeField != null) {
-                    val value = DeviceIdentity.sanitize(buffer.toString())
+                    val raw = buffer.toString()
+                    val value = if (activeField == "presentationUrl") {
+                        DeviceIdentity.sanitize(raw, MAX_FIELD_CHARS)
+                    } else {
+                        DeviceIdentity.sanitize(raw)
+                    }
                     if (value.isNotEmpty()) fields[activeField!!] = value
                     activeField = null
                     buffer.setLength(0)
