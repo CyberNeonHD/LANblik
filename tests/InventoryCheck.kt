@@ -1,5 +1,6 @@
 package be.lanblik.app
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 fun main() {
@@ -695,5 +696,272 @@ fun main() {
         "presentationurl" to longPresentation.toByteArray()
     )).presentationUrl == longPresentation) { "TXT presentation URL truncated" }
 
-    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence, filter, enrichment, UPnP policy, MAC, Wake-on-LAN, timeline and regression checks.")
+    // --- v0.1.7 profile validation and normalization ---
+    val legacyBefore = old.toString()
+    val legacyCheck = ProfileSafety.normalize(old)
+    check(legacyCheck.valid && legacyCheck.issues.isEmpty()) { "complete legacy profile must normalize without issues: ${legacyCheck.issues}" }
+    check(old.toString() == legacyBefore)
+    val legacyNormalized = legacyCheck.profile!!
+    check(legacyNormalized.getJSONObject("devices").getJSONObject("d1").getString("note") == "Desk")
+    check(legacyNormalized.getJSONObject("devices").getJSONObject("d1").getString("label") == "My printer")
+    check(legacyNormalized.getJSONArray("scans").length() == 1)
+    check(ProfileSafety.normalize(JSONObject("{}")).profile == null)
+    check(ProfileSafety.normalize(JSONObject("""{"id":"x"}""")).profile == null)
+    check(ProfileSafety.parse("not json").profile == null)
+    check(ProfileSafety.parse("").profile == null)
+
+    val minimal = JSONObject("""{"id":"minimal","name":"Minimal"}""")
+    val minimalBefore = minimal.toString()
+    val minimalCheck = ProfileSafety.normalize(minimal)
+    check(minimalCheck.valid)
+    check(minimal.toString() == minimalBefore)
+    check(minimalCheck.profile!!.getInt("sequence") == 0)
+    check(minimalCheck.profile.getJSONObject("devices").length() == 0)
+    check(minimalCheck.profile.getJSONArray("scans").length() == 0)
+    check(minimalCheck.issues.contains("missing_sequence"))
+
+    val sparseDevice = JSONObject("""{"id":"sparse","name":"Sparse","devices":{"d1":{"id":"d1"}},"scans":[{"at":10,"rows":[]}]}""")
+    val sparseCheck = ProfileSafety.normalize(sparseDevice)
+    val sparseNormalized = sparseCheck.profile!!
+    val sparseD1 = sparseNormalized.getJSONObject("devices").getJSONObject("d1")
+    check(sparseCheck.valid && sparseCheck.issues.any { it.startsWith("missing_device") })
+    check(sparseD1.getJSONArray("keys").length() == 0)
+    check(sparseD1.getLong("first") == 0L && sparseD1.getLong("last") == 0L)
+    check(sparseD1.getString("label") == "" && sparseD1.getString("icon") == "" && sparseD1.getString("note") == "")
+    check(sparseNormalized.getInt("sequence") == 1)
+
+    val orphanRaw = JSONObject("""{"id":"orphan","name":"Orphan","sequence":0,"devices":{},"scans":[{"at":30,"rows":[{"id":"d7","name":"Lost","ip":"192.0.2.7","types":[],"kind":"Device"}]},{"at":20,"rows":[]}]}""")
+    val orphanBefore = orphanRaw.toString()
+    val orphanCheck = ProfileSafety.normalize(orphanRaw)
+    check(orphanRaw.toString() == orphanBefore)
+    check(orphanCheck.valid && orphanCheck.issues.contains("orphan_row"))
+    check(orphanCheck.profile!!.getJSONObject("devices").has("d7"))
+    check(orphanCheck.profile.getInt("sequence") == 7)
+    val orphanCompare = Inventory.compare(orphanCheck.profile, 0, 1)
+    check(orphanCompare.size == 1 && orphanCompare[0].status == "New")
+    val rawOrphanCompare = runCatching { Inventory.compare(orphanRaw, 0, 1) }
+    check(rawOrphanCompare.isSuccess && rawOrphanCompare.getOrNull()!!.single().status == "Returned")
+
+    val scans55 = JSONArray()
+    for (i in 1..55) {
+        scans55.put(JSONObject().put("at", i).put("rows", JSONArray()))
+    }
+    val unordered = JSONObject().put("id", "unordered").put("name", "Unordered")
+        .put("devices", JSONObject()).put("scans", scans55).put("sequence", 0)
+    val unorderedCheck = ProfileSafety.normalize(unordered)
+    check(unorderedCheck.issues.contains("scan_order") && unorderedCheck.issues.contains("too_many_scans"))
+    val normalizedScans = unorderedCheck.profile!!.getJSONArray("scans")
+    check(normalizedScans.length() == 50)
+    check(normalizedScans.getJSONObject(0).getLong("at") == 55L)
+    check(normalizedScans.getJSONObject(49).getLong("at") == 6L)
+    check(scans55.length() == 55)
+
+    // --- v0.1.7 backup policy and restore planning ---
+    val currentBody = JSONObject("""{"id":"p1","name":"Current","sequence":0,"devices":{},"scans":[]}""").toString()
+    val previousBody = JSONObject("""{"id":"p1","name":"Previous","sequence":0,"devices":{},"scans":[]}""").toString()
+    check(!ProfileBackups.shouldStorePrevious(null, currentBody))
+    check(!ProfileBackups.shouldStorePrevious("", currentBody))
+    check(!ProfileBackups.shouldStorePrevious(currentBody, currentBody))
+    check(ProfileBackups.shouldStorePrevious(currentBody, previousBody))
+    val decodeValid = ProfileBackups.decodeBackup("p1", currentBody, 123L)
+    check(decodeValid != null && decodeValid.body == currentBody && decodeValid.savedAt == 123L)
+    check(ProfileBackups.decodeBackup("p2", currentBody, 123L) == null)
+    check(ProfileBackups.decodeBackup("p1", "bad", 123L) == null)
+    check(ProfileBackups.decodeBackup("p1", currentBody, 0L) == null)
+    val restore = ProfileBackups.restorePlan("p1", currentBody, previousBody)
+    check(restore != null && restore.restored.getString("name") == "Previous")
+    check(restore!!.backupOfCurrent == currentBody)
+    check(ProfileBackups.restorePlan("p1", currentBody, currentBody.replace("p1", "p2")) == null)
+    check(ProfileBackups.restorePlan("p1", currentBody, "broken") == null)
+    val restoreFromInvalidCurrent = ProfileBackups.restorePlan("p1", null, previousBody)
+    check(restoreFromInvalidCurrent != null && restoreFromInvalidCurrent.backupOfCurrent == null)
+
+    // --- v0.1.7 backup envelope, import planning and CSV ---
+    val richAnnouncement = Announcement(
+        "Study Printer", "_ipp._tcp.", "192.0.2.55", kind = "Printer", source = "mDNS",
+        identity = "printer-1", mac = "00:00:0C:AA:BB:CC", manufacturer = "Brother",
+        model = "L2350DW", modelNumber = "MN-7", serial = "SER-7", firmware = "1.2.3",
+        presentationUrl = "http://192.0.2.55/"
+    )
+    val richDiagnostics = ScanDiagnostics(
+        probes = listOf(doneMdns, doneSsdp, doneSweep, ProbeResult(Probe.DNS, ProbePhase.DONE, count = 1, durationMs = 1000)),
+        durationMs = 7000
+    )
+    var richProfile = Inventory.append(
+        Inventory.create("rich-id", "Rich, \"Home\""),
+        listOf(richAnnouncement),
+        500,
+        -48,
+        5180,
+        richDiagnostics
+    )
+    richProfile.getJSONObject("devices").getJSONObject("d1")
+        .put("label", "Line 1, \"quoted\"\nLine 2")
+        .put("icon", "Printer")
+        .put("note", "Desk, \"near\" window\nrow 2")
+        .put("customFuture", "keep-me")
+    richProfile.put("customProfileField", "kept")
+    val secondProfile = Inventory.append(
+        Inventory.create("second-id", "Guest"),
+        listOf(Announcement("Router", "_ssdp._tcp.", "192.0.2.1", kind = "Router", source = "UPnP", identity = "uuid:r")),
+        501, -60, 2412
+    )
+    val serialized = BackupFormat.serialize(listOf(richProfile, secondProfile), 1700000000000L, "0.1.7")
+    val envelope = JSONObject(serialized)
+    check(envelope.getInt("schema") == 1)
+    check(envelope.getLong("exportedAt") == 1700000000000L)
+    check(envelope.getString("appVersion") == "0.1.7")
+    check(envelope.getJSONArray("profiles").length() == 2)
+    val parsed = BackupFormat.parse(serialized)
+    check(parsed is BackupParse.Success)
+    val parsedSuccess = parsed as BackupParse.Success
+    check(parsedSuccess.profiles.size == 2 && parsedSuccess.exportedAt == 1700000000000L && parsedSuccess.appVersion == "0.1.7")
+    val roundTripRich = parsedSuccess.profiles[0]
+    val roundTripDevice = roundTripRich.getJSONObject("devices").getJSONObject("d1")
+    check(roundTripRich.getString("name") == "Rich, \"Home\"")
+    check(roundTripRich.getString("customProfileField") == "kept")
+    check(roundTripDevice.getString("label") == "Line 1, \"quoted\"\nLine 2")
+    check(roundTripDevice.getString("note") == "Desk, \"near\" window\nrow 2")
+    check(roundTripDevice.getString("mac") == "00:00:0C:AA:BB:CC")
+    check(roundTripDevice.getString("vendor") == "Cisco Systems, Inc")
+    check(roundTripDevice.getString("manufacturer") == "Brother")
+    check(roundTripDevice.getString("model") == "L2350DW")
+    check(roundTripDevice.getString("modelNumber") == "MN-7")
+    check(roundTripDevice.getString("serial") == "SER-7")
+    check(roundTripDevice.getString("firmware") == "1.2.3")
+    check(roundTripDevice.getString("presentationUrl") == "http://192.0.2.55/")
+    check(roundTripDevice.getLong("lastConfirmedAt") == 500L)
+    check(roundTripDevice.getString("customFuture") == "keep-me")
+    val roundTripScan = roundTripRich.getJSONArray("scans").getJSONObject(0)
+    check(roundTripScan.getInt("signal") == -48 && roundTripScan.getInt("band") == 5180)
+    val roundTripDiagnostics = ScanDiagnostics.fromScan(roundTripScan)
+    check(roundTripDiagnostics != null && roundTripDiagnostics.durationMs == 7000L)
+    check(roundTripScan.getJSONArray("rows").getJSONObject(0).getString("serial") == "SER-7")
+
+    val malformedBackup = BackupFormat.parse("not a backup")
+    check(malformedBackup is BackupParse.Failure && malformedBackup.error == BackupError.MALFORMED)
+    check((malformedBackup as BackupParse.Failure).message == "Not a valid LANblik backup.")
+    check(BackupFormat.parse("").errorOrNull() == BackupError.MALFORMED)
+    check(BackupFormat.parse("""{"schema":"1","profiles":[]}""").errorOrNull() == BackupError.MALFORMED)
+    check(BackupFormat.parse("""{"schema":2,"profiles":[]}""").errorOrNull() == BackupError.UNKNOWN_SCHEMA)
+    check(BackupFormat.parse("""{"schema":1}""").errorOrNull() == BackupError.MALFORMED)
+    check(BackupFormat.parse("""{"schema":1,"profiles":[]}""").errorOrNull() == BackupError.EMPTY)
+    check(BackupFormat.parse("""{"schema":1,"profiles":[{"id":"p"}]}""").errorOrNull() == BackupError.MALFORMED)
+    check(BackupFormat.parse(ByteArray(BackupFormat.MAX_BYTES + 1)).errorOrNull() == BackupError.TOO_LARGE)
+    val unknownSchema = BackupFormat.parse("""{"schema":9,"profiles":[]}""") as BackupParse.Failure
+    check(unknownSchema.message.contains("newer LANblik version"))
+
+    check(BackupImport.uniqueName("Home", listOf("Home")) == "Home (imported)")
+    check(BackupImport.uniqueName("home", listOf("Home")) == "home (imported)")
+    check(BackupImport.uniqueName("Home", listOf("Home", "Home (imported)")) == "Home (imported 2)")
+    check(BackupImport.uniqueName("Work", listOf("Home")) == "Work")
+    val longName = "N".repeat(40)
+    val longImported = BackupImport.uniqueName(longName, listOf(longName))
+    check(longImported.length <= 40 && longImported.endsWith(" (imported)"))
+
+    var generated = 0
+    val existingProfiles = listOf(
+        Inventory.create("p1", "Home"),
+        Inventory.create("p9", "Home (imported)")
+    )
+    val importSource = listOf(
+        JSONObject(richProfile.toString()).put("id", "p1").put("name", "Home"),
+        Inventory.create("p2", "home").put("custom", 5),
+        Inventory.create("p1", "Work")
+    )
+    val plan = BackupImport.plan(importSource, existingProfiles) { "new-${++generated}" }
+    check(plan.profileCount == 3)
+    check(plan.deviceCount == 1 && plan.scanCount == 1)
+    check(plan.profiles.map { it.getString("name") } == listOf("Home (imported 2)", "home (imported 3)", "Work"))
+    check(plan.profiles[0].getString("id") == "new-1")
+    check(plan.profiles[1].getString("id") == "p2" && plan.profiles[1].getInt("custom") == 5)
+    check(plan.profiles[2].getString("id") == "new-2")
+    check(plan.regeneratedIds == 2)
+    check(plan.renamed.size == 2)
+    check(existingProfiles.map { it.getString("id") } == listOf("p1", "p9"))
+    check(plan.profiles[0].getJSONObject("devices").getJSONObject("d1").getString("customFuture") == "keep-me")
+
+    check(InventoryCsv.escape("plain") == "plain")
+    check(InventoryCsv.escape("a,b") == "\"a,b\"")
+    check(InventoryCsv.escape("a\"b") == "\"a\"\"b\"")
+    check(InventoryCsv.escape("a\nb") == "\"a\nb\"")
+    check(InventoryCsv.escape("a\r\nb") == "\"a\r\nb\"")
+    val csv = InventoryCsv.export(richProfile)
+    check(csv.startsWith("Name,Type,Status,IP,MAC,Vendor,Manufacturer,Model,Notes\r\n"))
+    check(csv.contains("\"Line 1, \"\"quoted\"\"\nLine 2\""))
+    check(csv.contains("192.0.2.55"))
+    check(csv.contains("00:00:0C:AA:BB:CC"))
+    check(csv.contains("Cisco Systems, Inc"))
+    check(csv.contains("Brother"))
+    check(csv.contains("L2350DW"))
+    check(csv.contains("\"Desk, \"\"near\"\" window\nrow 2\""))
+    check(InventoryCsv.export(null) == "Name,Type,Status,IP,MAC,Vendor,Manufacturer,Model,Notes\r\n")
+    check(InventoryCsv.export(Inventory.create("empty", "Empty")) == "Name,Type,Status,IP,MAC,Vendor,Manufacturer,Model,Notes\r\n")
+    val latestOnlyProfile = Inventory.append(
+        Inventory.append(
+            Inventory.create("csv", "CSV"),
+            listOf(Announcement("Old Device", "_ipp._tcp.", "192.0.2.70", source = "mDNS", identity = "old")),
+            10, null, null
+        ),
+        listOf(Announcement("New Device", "_http._tcp.", "192.0.2.71", source = "mDNS", identity = "new")),
+        20, null, null
+    )
+    val latestCsv = InventoryCsv.export(latestOnlyProfile)
+    check(latestCsv.contains("New Device") && !latestCsv.contains("Old Device"))
+    check(latestCsv.lines().filter { it.isNotEmpty() }.size == 2)
+
+    // --- v0.1.7 redacted shareable snapshot ---
+    val snapshotProfile = Inventory.append(
+        Inventory.create("snap", "Home Network"),
+        listOf(richAnnouncement.copy(name = "Study Printer", ip = "192.0.2.55")),
+        1000, null, null
+    )
+    val redacted = DeviceSnapshot.build(snapshotProfile, 0, 1, SnapshotOptions(), "Today")
+    check(redacted.hasDevices && redacted.deviceCount == 1 && redacted.hasScan)
+    check(redacted.text.startsWith("LANblik snapshot\nProfile: Home Network\nScan: Today\n"))
+    check(redacted.text.contains("1. Study Printer — Printer — Baseline"))
+    check(redacted.text.contains("   Vendor: Cisco Systems, Inc"))
+    check(redacted.text.contains("IP hidden") && redacted.text.contains("MAC hidden"))
+    check(!redacted.text.contains("192.0.2.55") && !redacted.text.contains("00:00:0C:AA:BB:CC"))
+    val withIp = DeviceSnapshot.build(snapshotProfile, 0, 1, SnapshotOptions(includeIp = true), "Today")
+    check(withIp.text.contains("192.0.2.55") && withIp.text.contains("IP included"))
+    check(!withIp.text.contains("00:00:0C:AA:BB:CC"))
+    val snapshotMac = DeviceSnapshot.build(snapshotProfile, 0, 1, SnapshotOptions(includeMac = true), "Today")
+    check(snapshotMac.text.contains("00:00:0C:AA:BB:CC") && snapshotMac.text.contains("MAC included"))
+    check(!snapshotMac.text.contains("192.0.2.55"))
+    val withBoth = DeviceSnapshot.build(snapshotProfile, 0, 1, SnapshotOptions(true, true), "Today")
+    check(withBoth.text.contains("192.0.2.55") && withBoth.text.contains("00:00:0C:AA:BB:CC"))
+    val noScan = DeviceSnapshot.build(Inventory.create("none", "None"), 0, 1, SnapshotOptions(), "")
+    check(!noScan.hasDevices && !noScan.hasScan)
+    check(noScan.text.contains("No devices to share yet — run a scan first."))
+    val zeroScan = DeviceSnapshot.build(
+        Inventory.append(Inventory.create("zero", "Zero"), emptyList(), 5, null, null),
+        0, 1, SnapshotOptions(), "Today"
+    )
+    check(zeroScan.hasScan && !zeroScan.hasDevices && zeroScan.text.contains("No devices were found in this view."))
+    val singleLineName = JSONObject(
+        """{"id":"snap2","name":"Snap","sequence":1,"devices":{"d1":{"id":"d1","first":1,"last":1,"keys":[],"label":"Bad\nName","icon":"","note":""}},"scans":[{"at":1,"rows":[{"id":"d1","name":"x","ip":"","kind":"Device","types":[],"sources":[]}]}]}"""
+    )
+    val cleanLine = DeviceSnapshot.build(singleLineName, 0, 1, SnapshotOptions(), "Now")
+    check(cleanLine.text.contains("1. Bad Name — Device — Baseline"))
+    val bigDevices = JSONObject()
+    val bigRows = JSONArray()
+    for (i in 0 until 300) {
+        val id = "d$i"
+        bigDevices.put(id, JSONObject().put("id", id).put("first", 1L).put("last", 1L)
+            .put("keys", JSONArray()).put("label", "Device number $i with a moderately long name").put("icon", "").put("note", ""))
+        bigRows.put(JSONObject().put("id", id).put("name", "name $i").put("ip", "10.0.0.${i % 250}")
+            .put("kind", "Device").put("types", JSONArray()).put("sources", JSONArray()))
+    }
+    val bigProfile = JSONObject().put("id", "big").put("name", "Big").put("sequence", 300)
+        .put("devices", bigDevices).put("scans", JSONArray().put(JSONObject().put("at", 1L).put("rows", bigRows)))
+    val truncated = DeviceSnapshot.build(bigProfile, 0, 1, SnapshotOptions(), "Now")
+    check(truncated.deviceCount == 300)
+    check(truncated.text.length <= DeviceSnapshot.MAX_LENGTH)
+    check(truncated.text.contains("snapshot shortened"))
+    check(!redacted.text.contains("192.0.2.55") && !withBoth.text.contains("IP hidden"))
+
+    println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence, filter, enrichment, UPnP policy, MAC, Wake-on-LAN, timeline, regression, profile safety, backup, restore, envelope, CSV and snapshot checks.")
 }
+
+private fun BackupParse.errorOrNull(): BackupError? = (this as? BackupParse.Failure)?.error

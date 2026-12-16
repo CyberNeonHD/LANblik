@@ -40,12 +40,15 @@ import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.text.DateFormat
+import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -65,6 +68,29 @@ class MainActivity : Activity() {
 
     private val profiles = mutableListOf<JSONObject>()
     private var profile: JSONObject? = null
+
+    private var quarantinedCount = 0
+    private var selectedQuarantined = false
+    private var pendingExport: PendingExport? = null
+    private var importInProgress = false
+
+    private data class PendingExport(
+        val content: ByteArray,
+        val mime: String,
+        val success: String
+    )
+
+    private data class ExportRequest(
+        val title: String,
+        val subject: String,
+        val contents: String,
+        val fileName: String,
+        val mime: String,
+        val success: String,
+        val produce: () -> String
+    )
+
+    private data class MenuAction(val label: String, val action: () -> Unit)
 
     /** 0 = Overview, 1 = Devices, 2 = History, 3 = Wi-Fi. */
     private var tab = 0
@@ -177,6 +203,24 @@ class MainActivity : Activity() {
         refresh.run()
     }
 
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        when (requestCode) {
+            REQUEST_EXPORT -> {
+                val pending = pendingExport
+                pendingExport = null
+                if (resultCode != RESULT_OK || pending == null) return
+                val uri = data?.data ?: return
+                writeExport(uri, pending)
+            }
+            REQUEST_IMPORT -> {
+                if (resultCode != RESULT_OK) return
+                val uri = data?.data ?: return
+                readImport(uri)
+            }
+        }
+    }
+
     override fun onStop() {
         visible = false
         handler.removeCallbacks(refresh)
@@ -196,10 +240,48 @@ class MainActivity : Activity() {
     private fun openDatabase() {
         db = openOrCreateDatabase("lanblik.db", MODE_PRIVATE, null)
         db.execSQL("CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
-        db.rawQuery("SELECT body FROM profiles ORDER BY rowid DESC", null).use { cursor ->
-            while (cursor.moveToNext()) profiles += JSONObject(cursor.getString(0))
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS profile_backups " +
+                "(profile_id TEXT PRIMARY KEY, body TEXT NOT NULL, saved_at INTEGER NOT NULL)"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS quarantined_profiles " +
+                "(profile_id TEXT PRIMARY KEY, body TEXT NOT NULL, reason TEXT NOT NULL, quarantined_at INTEGER NOT NULL)"
+        )
+        profiles.clear()
+        quarantinedCount = 0
+        selectedQuarantined = false
+        var firstRow = true
+        val now = System.currentTimeMillis()
+        db.rawQuery("SELECT id, body FROM profiles ORDER BY rowid DESC", null).use { cursor ->
+            while (cursor.moveToNext()) {
+                val rowId = cursor.getString(0).orEmpty()
+                val body = cursor.getString(1).orEmpty()
+                val check = ProfileSafety.parse(body)
+                val parsed = check.profile
+                if (parsed == null || parsed.optString("id") != rowId) {
+                    quarantinedCount++
+                    if (firstRow) selectedQuarantined = true
+                    quarantineRow(rowId, body, if (parsed == null) "unreadable" else "profile_mismatch", now)
+                } else {
+                    profiles += parsed
+                }
+                firstRow = false
+            }
         }
         profile = profiles.firstOrNull()
+    }
+
+    private fun quarantineRow(profileId: String, body: String, reason: String, now: Long) {
+        runCatching {
+            val values = ContentValues().apply {
+                put("profile_id", profileId)
+                put("body", body)
+                put("reason", reason)
+                put("quarantined_at", now)
+            }
+            db.insertWithOnConflict("quarantined_profiles", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        }
     }
 
     private fun buildLayout() {
@@ -318,24 +400,34 @@ class MainActivity : Activity() {
     private fun overview() {
         overviewHero()
         scanAction()
+        if (selectedQuarantined) recoveryBanner()
         if (scan != null) scanProgress()
+        if (quarantinedCount > 0) attentionCard()
 
         val current = profile
         if (current == null) {
-            label(content, "Choose a profile to save your first scan.")
+            if (quarantinedCount > 0 && profiles.isEmpty()) {
+                label(content, "No readable profiles are available. You can create a new profile and start scanning again.")
+                button(content, "Create profile", accent = true) { editProfileName(rename = false) }
+            } else {
+                label(content, "Choose a profile to save your first scan.")
+            }
+            shareSnapshotEntry(hasScan = false)
             return
         }
-        val latest = current.getJSONArray("scans").optJSONObject(0)
+        val latest = current.optJSONArray("scans")?.optJSONObject(0)
         if (latest == null) {
             label(content, "Your first scan creates a baseline.")
+            shareSnapshotEntry(hasScan = false)
             return
         }
 
         label(content, "Last scan", 20, ink, bold = true)
-        label(content, stamp(latest.getLong("at")))
+        label(content, stamp(latest.optLong("at", 0L)))
         stats(Inventory.compare(current, 0, 1))
-        val deviceCount = latest.getJSONArray("rows").length()
+        val deviceCount = latest.optJSONArray("rows")?.length() ?: 0
         diagnosticsCard(latest, deviceCount)
+        shareSnapshotEntry(hasScan = true)
 
         if (deviceCount == 0) {
             label(
@@ -345,6 +437,89 @@ class MainActivity : Activity() {
                 warning
             )
         }
+    }
+
+    private fun recoveryBanner() {
+        val card = column().apply {
+            background = panel(returnedBadge, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(4))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        label(card, "LANblik recovered safely", 15, returnedText, bold = true).isAccessibilityHeading = true
+        val countText = if (quarantinedCount == 1) {
+            "1 profile could not be read and was set aside."
+        } else {
+            "$quarantinedCount profiles could not be read and were set aside."
+        }
+        label(card, countText, 13, ink)
+        button(card, "Details") { showQuarantineDetails() }
+    }
+
+    private fun attentionCard() {
+        val card = column().apply {
+            background = panel(Color.WHITE, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(6))
+        }
+        content.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        val title = if (quarantinedCount == 1) "1 profile needs attention" else "$quarantinedCount profiles need attention"
+        label(card, title, 15, ink, bold = true).isAccessibilityHeading = true
+        val body = if (quarantinedCount == 1) {
+            "We could not read this profile. Other profiles and scans are safe. Nothing was deleted."
+        } else {
+            "We could not read these profiles. Other profiles and scans are safe. Nothing was deleted."
+        }
+        label(card, body, 13, ink)
+        button(card, "Review", accent = true) { showQuarantineDetails() }
+    }
+
+    private fun showQuarantineDetails() {
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        view.addView(TextView(this).apply {
+            text = "Profile needs attention"
+            textSize = 22f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+        })
+        val countText = if (quarantinedCount == 1) {
+            "One stored profile could not be read."
+        } else {
+            "$quarantinedCount stored profiles could not be read."
+        }
+        view.addView(TextView(this).apply {
+            text = "$countText Each one was kept aside and not deleted. Other profiles and scans loaded normally. " +
+                "Backups and exports include only readable profiles, so you can keep using LANblik safely."
+            textSize = 14f
+            setTextColor(ink)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(10), 0, 0)
+        })
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        dialogButton(actions, "Close", accent = true) { dialog.dismiss() }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
+    }
+
+    private fun shareSnapshotEntry(hasScan: Boolean) {
+        val description = if (hasScan) "Share snapshot" else "Share snapshot, run a scan first"
+        button(
+            content,
+            "Share snapshot",
+            accent = false,
+            enabled = hasScan,
+            description = description
+        ) {
+            val current = profile ?: return@button
+            if (tab == 1) {
+                showShareDialog(current, index, base, filter, query)
+            } else {
+                showShareDialog(current, 0, 1, "All", "")
+            }
+        }
+        if (!hasScan) label(content, "Run a scan first to share a snapshot.", 13, muted)
     }
 
     private fun overviewHero() {
@@ -615,29 +790,38 @@ class MainActivity : Activity() {
     private fun profilesMenu() {
         if (scan != null) return notice("Finish or cancel the scan first.")
 
-        val actions = buildList {
-            addAll(profiles.map { it.getString("name") })
-            add("Create profile")
-            if (profile != null) {
-                add("Rename selected profile")
-                add("Delete selected profile")
-            }
+        val actions = mutableListOf<MenuAction>()
+        profiles.forEachIndexed { position, entry ->
+            actions += MenuAction(entry.optString("name")) { selectProfile(position) }
         }
+        actions += MenuAction("Create profile") { editProfileName(rename = false) }
+        val current = profile
+        if (current != null) {
+            val id = current.optString("id")
+            val restoreLabel = if (hasBackup(id)) {
+                "Restore previous version"
+            } else {
+                "Restore previous version (no backup yet)"
+            }
+            actions += MenuAction("Rename selected profile") { editProfileName(rename = true) }
+            actions += MenuAction("Delete selected profile") { deleteProfile() }
+            actions += MenuAction(restoreLabel) { restorePrevious() }
+            actions += MenuAction("Export selected profile") { exportSelectedProfile() }
+        }
+        if (profiles.isNotEmpty()) actions += MenuAction("Export all profiles") { exportAllProfiles() }
+        if (current != null) actions += MenuAction("Export devices as CSV") { exportCsv() }
+        actions += MenuAction("Import backup") { importBackup() }
+
         AlertDialog.Builder(this)
             .setTitle("Network profiles")
-            .setItems(actions.toTypedArray()) { _, position ->
-                when {
-                    position < profiles.size -> selectProfile(position)
-                    position == profiles.size -> editProfileName(rename = false)
-                    position == profiles.size + 1 -> editProfileName(rename = true)
-                    else -> deleteProfile()
-                }
+            .setItems(actions.map { it.label }.toTypedArray()) { _, position ->
+                actions[position].action()
             }
             .show()
     }
 
     private fun selectProfile(position: Int) {
-        profile = profiles[position]
+        profile = profiles.getOrNull(position) ?: return
         confirmedSession = ""
         go(0)
     }
@@ -645,7 +829,7 @@ class MainActivity : Activity() {
     private fun editProfileName(rename: Boolean, after: (() -> Unit)? = null) {
         val field = EditText(this).apply {
             setSingleLine()
-            setText(if (rename) profile?.getString("name") else radio.name.ifEmpty { "Home" })
+            setText(if (rename) profile?.optString("name").orEmpty() else radio.name.ifEmpty { "Home" })
             selectAll()
         }
         val dialog = AlertDialog.Builder(this)
@@ -661,8 +845,9 @@ class MainActivity : Activity() {
                 field.error = "Enter a unique name, up to 40 characters."
                 return@setOnClickListener
             }
-            val updated = if (rename) {
-                JSONObject(profile.toString()).put("name", name)
+            val existing = profile
+            val updated = if (rename && existing != null) {
+                JSONObject(existing.toString()).put("name", name)
             } else {
                 Inventory.create(UUID.randomUUID().toString(), name)
             }
@@ -677,13 +862,13 @@ class MainActivity : Activity() {
 
     private fun isValidProfileName(name: String, rename: Boolean): Boolean {
         if (name.isEmpty() || name.length > 40) return false
-        return profiles.none { (!rename || it !== profile) && it.getString("name").equals(name, true) }
+        return profiles.none { (!rename || it !== profile) && it.optString("name").equals(name, true) }
     }
 
     private fun deleteProfile() {
         val current = profile ?: return
         AlertDialog.Builder(this)
-            .setTitle("Delete " + current.getString("name") + "?")
+            .setTitle("Delete " + current.optString("name") + "?")
             .setMessage("Permanently remove this profile, scans and labels.")
             .setNegativeButton("Keep", null)
             .setPositiveButton("Delete") { _, _ -> performDelete(current) }
@@ -691,11 +876,663 @@ class MainActivity : Activity() {
     }
 
     private fun performDelete(target: JSONObject) {
-        if (db.delete("profiles", "id=?", arrayOf(target.getString("id"))) != 1) return
+        val id = target.optString("id")
+        if (db.delete("profiles", "id=?", arrayOf(id)) != 1) return
+        runCatching { db.delete("profile_backups", "profile_id=?", arrayOf(id)) }
         profiles.remove(target)
         profile = profiles.firstOrNull()
         confirmedSession = ""
         go(0)
+    }
+
+    // ------------------------------------------------------- profile safety
+
+    private fun hasBackup(profileId: String): Boolean = runCatching {
+        db.rawQuery(
+            "SELECT 1 FROM profile_backups WHERE profile_id=? LIMIT 1",
+            arrayOf(profileId)
+        ).use { cursor -> cursor.moveToFirst() }
+    }.getOrDefault(false)
+
+    private fun loadBackup(profileId: String): BackupRow? = runCatching {
+        db.rawQuery(
+            "SELECT body, saved_at FROM profile_backups WHERE profile_id=?",
+            arrayOf(profileId)
+        ).use { cursor ->
+            if (!cursor.moveToFirst()) return@use null
+            BackupRow(profileId, cursor.getString(0).orEmpty(), cursor.getLong(1))
+        }
+    }.getOrNull()
+
+    private fun restorePrevious() {
+        if (scan != null) return notice("Finish or cancel the scan first.")
+        val current = profile ?: return
+        val id = current.optString("id")
+        val backup = loadBackup(id)
+        if (backup == null) {
+            val message = "No backup yet."
+            notice(message)
+            announce(message)
+            return
+        }
+        val restored = ProfileSafety.parse(backup.body).profile
+        if (restored == null || restored.optString("id") != id) {
+            val message = "Could not restore — current profile left unchanged."
+            notice(message)
+            announce(message)
+            return
+        }
+        showRestoreDialog(current, backup, restored)
+    }
+
+    private fun showRestoreDialog(current: JSONObject, backup: BackupRow, parsed: JSONObject) {
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        view.addView(TextView(this).apply {
+            text = "Restore previous version"
+            textSize = 22f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+        })
+        val dateText = stamp(backup.savedAt)
+        val card = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+        }
+        view.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+        detailRow(card, "Profile", current.optString("name"))
+        detailRow(card, "Backup date", dateText)
+        detailRow(card, "Scans", (parsed.optJSONArray("scans")?.length() ?: 0).toString())
+        view.addView(TextView(this).apply {
+            text = "Replace current profile with version from $dateText. Current version is backed up first."
+            textSize = 13f
+            setTextColor(ink)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(12), 0, 0)
+        })
+        val errorView = TextView(this).apply {
+            textSize = 13f
+            setTextColor(muted)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(8), 0, 0)
+            visibility = View.GONE
+        }
+        view.addView(errorView)
+
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        dialogButton(actions, "Cancel", accent = false) { dialog.dismiss() }
+        dialogButton(actions, "Restore", accent = true) {
+            if (performRestore(current.optString("id"), backup, System.currentTimeMillis())) {
+                dialog.dismiss()
+                val message = "Previous version restored."
+                notice(message)
+                announce(message)
+                confirmedSession = ""
+                render()
+            } else {
+                val message = "Could not restore — current profile left unchanged."
+                errorView.text = message
+                errorView.visibility = View.VISIBLE
+                notice(message)
+                announce(message)
+            }
+        }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
+    }
+
+    private fun performRestore(profileId: String, backup: BackupRow, now: Long): Boolean {
+        val currentBody = runCatching {
+            db.rawQuery("SELECT body FROM profiles WHERE id=?", arrayOf(profileId)).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0).orEmpty() else null
+            }
+        }.getOrNull() ?: return false
+        val plan = ProfileBackups.restorePlan(profileId, currentBody, backup.body) ?: return false
+        return try {
+            db.beginTransaction()
+            try {
+                if (plan.backupOfCurrent != null && plan.backupOfCurrent != plan.restoredBody) {
+                    val backupValues = ContentValues().apply {
+                        put("profile_id", profileId)
+                        put("body", plan.backupOfCurrent)
+                        put("saved_at", now)
+                    }
+                    check(
+                        db.insertWithOnConflict(
+                            "profile_backups",
+                            null,
+                            backupValues,
+                            SQLiteDatabase.CONFLICT_REPLACE
+                        ) != -1L
+                    )
+                }
+                val values = ContentValues().apply {
+                    put("id", profileId)
+                    put("body", plan.restoredBody)
+                }
+                check(db.insertWithOnConflict("profiles", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            val restored = plan.restored
+            val existing = profiles.indexOfFirst { it.optString("id") == profileId }
+            if (existing >= 0) profiles[existing] = restored else profiles.add(0, restored)
+            profile = restored
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    // ------------------------------------------------------ export/import
+
+    private fun appVersion(): String = runCatching {
+        packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+    }.getOrDefault("").ifEmpty { "0.1.7" }
+
+    private fun fileStamp(): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+    private fun countLabel(count: Int, singular: String): String =
+        if (count == 1) "1 $singular" else "$count ${singular}s"
+
+    private fun exportSelectedProfile() {
+        if (scan != null) return notice("Finish or cancel the scan first.")
+        val current = profile ?: return
+        val devices = current.optJSONObject("devices")?.length() ?: 0
+        val scans = current.optJSONArray("scans")?.length() ?: 0
+        showExportDialog(ExportRequest(
+            title = "Export selected profile",
+            subject = current.optString("name"),
+            contents = countLabel(devices, "device") + " · " + countLabel(scans, "scan"),
+            fileName = "lanblik-profile-" + fileStamp() + ".json",
+            mime = BackupFormat.MIME_JSON,
+            success = "Backup exported."
+        ) {
+            BackupFormat.serialize(listOf(current), System.currentTimeMillis(), appVersion())
+        })
+    }
+
+    private fun exportAllProfiles() {
+        if (scan != null) return notice("Finish or cancel the scan first.")
+        if (profiles.isEmpty()) return notice("No profiles to export.")
+        val devices = profiles.sumOf { it.optJSONObject("devices")?.length() ?: 0 }
+        val scans = profiles.sumOf { it.optJSONArray("scans")?.length() ?: 0 }
+        showExportDialog(ExportRequest(
+            title = "Export all profiles",
+            subject = "All profiles (" + profiles.size + ")",
+            contents = countLabel(profiles.size, "profile") + " · " +
+                countLabel(devices, "device") + " · " + countLabel(scans, "scan"),
+            fileName = "lanblik-all-" + fileStamp() + ".json",
+            mime = BackupFormat.MIME_JSON,
+            success = "Backup exported."
+        ) {
+            BackupFormat.serialize(profiles, System.currentTimeMillis(), appVersion())
+        })
+    }
+
+    private fun exportCsv() {
+        if (scan != null) return notice("Finish or cancel the scan first.")
+        val current = profile ?: return
+        val rows = current.optJSONArray("scans")?.optJSONObject(0)?.optJSONArray("rows")?.length() ?: 0
+        showExportDialog(ExportRequest(
+            title = "Export devices as CSV",
+            subject = current.optString("name"),
+            contents = countLabel(rows, "device") + " from the latest scan",
+            fileName = "lanblik-profile-" + fileStamp() + ".csv",
+            mime = BackupFormat.MIME_CSV,
+            success = "CSV exported."
+        ) {
+            InventoryCsv.export(current)
+        })
+    }
+
+    private fun showExportDialog(request: ExportRequest) {
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        view.addView(TextView(this).apply {
+            text = request.title
+            textSize = 22f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+        })
+        view.addView(TextView(this).apply {
+            text = "Backup files are plain text and include names, labels, notes, IPs and MACs. Store them privately."
+            textSize = 13f
+            setTextColor(warning)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(8), 0, 0)
+        })
+        val card = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+        }
+        view.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+        detailRow(card, "Profile", request.subject)
+        detailRow(card, "Contents", request.contents)
+        detailRow(card, "Date", stamp(System.currentTimeMillis()))
+
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        dialogButton(actions, "Cancel", accent = false) { dialog.dismiss() }
+        dialogButton(actions, "Export", accent = true) {
+            val content = runCatching { request.produce() }.getOrNull()
+            if (content == null) {
+                notice("Could not export.")
+                return@dialogButton
+            }
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(request.mime)
+                .putExtra(Intent.EXTRA_TITLE, request.fileName)
+            pendingExport = PendingExport(
+                content.toByteArray(Charsets.UTF_8),
+                request.mime,
+                request.success
+            )
+            try {
+                startActivityForResult(intent, REQUEST_EXPORT)
+                dialog.dismiss()
+            } catch (e: ActivityNotFoundException) {
+                pendingExport = null
+                notice("No file picker available.")
+            } catch (e: Exception) {
+                pendingExport = null
+                notice("No file picker available.")
+            }
+        }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
+    }
+
+    private fun writeExport(uri: Uri, pending: PendingExport) {
+        try {
+            val stream = contentResolver.openOutputStream(uri) ?: throw IllegalStateException("No output stream")
+            stream.use { it.write(pending.content) }
+            notice(pending.success)
+            announce(pending.success)
+        } catch (e: Exception) {
+            notice("Could not export.")
+        }
+    }
+
+    private fun importBackup() {
+        if (scan != null) return notice("Finish or cancel the scan first.")
+        if (importInProgress) return
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+            .addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("*/*")
+            .putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf("application/json", "text/plain", "application/octet-stream")
+            )
+        try {
+            startActivityForResult(intent, REQUEST_IMPORT)
+        } catch (e: ActivityNotFoundException) {
+            notice("No file picker available.")
+        } catch (e: Exception) {
+            notice("No file picker available.")
+        }
+    }
+
+    private fun readImport(uri: Uri) {
+        if (importInProgress) return
+        importInProgress = true
+        Thread({
+            val result = runCatching { readBackupFile(uri) }
+                .getOrElse { BackupParse.Failure(BackupError.MALFORMED, "Not a valid LANblik backup.") }
+            handler.post {
+                importInProgress = false
+                if (isFinishing || isDestroyed) return@post
+                handleImportResult(result)
+            }
+        }, "lanblik-import").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun readBackupFile(uri: Uri): BackupParse {
+        val descriptor = runCatching { contentResolver.openAssetFileDescriptor(uri, "r") }.getOrNull()
+        val declared = descriptor?.length ?: -1L
+        runCatching { descriptor?.close() }
+        if (declared > BackupFormat.MAX_BYTES) {
+            return BackupParse.Failure(BackupError.TOO_LARGE, "Backup file is too large (limit 10 MB).")
+        }
+        val input = contentResolver.openInputStream(uri)
+            ?: return BackupParse.Failure(BackupError.MALFORMED, "Not a valid LANblik backup.")
+        input.use { stream ->
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var total = 0
+            while (true) {
+                val read = stream.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > BackupFormat.MAX_BYTES) {
+                    return BackupParse.Failure(BackupError.TOO_LARGE, "Backup file is too large (limit 10 MB).")
+                }
+                out.write(buffer, 0, read)
+            }
+            return BackupFormat.parse(out.toByteArray())
+        }
+    }
+
+    private fun handleImportResult(result: BackupParse) {
+        when (result) {
+            is BackupParse.Failure -> {
+                AlertDialog.Builder(this)
+                    .setTitle("Could not import")
+                    .setMessage(result.message + "\n\nNothing was changed.")
+                    .setPositiveButton("Close", null)
+                    .show()
+                notice(result.message)
+                announce(result.message)
+            }
+            is BackupParse.Success -> {
+                val plan = runCatching {
+                    BackupImport.plan(result.profiles, profiles) { UUID.randomUUID().toString() }
+                }.getOrNull()
+                if (plan == null) {
+                    AlertDialog.Builder(this)
+                        .setTitle("Could not import")
+                        .setMessage("Not a valid LANblik backup.\n\nNothing was changed.")
+                        .setPositiveButton("Close", null)
+                        .show()
+                    notice("Not a valid LANblik backup.")
+                    announce("Not a valid LANblik backup.")
+                    return
+                }
+                showImportSummary(plan)
+            }
+        }
+    }
+
+    private fun showImportSummary(plan: ImportPlan) {
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        view.addView(TextView(this).apply {
+            text = "Import backup"
+            textSize = 22f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+        })
+        view.addView(TextView(this).apply {
+            text = "Review what will be added. Existing profiles are never deleted or overwritten."
+            textSize = 13f
+            setTextColor(muted)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(6), 0, 0)
+        })
+        val card = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+        }
+        view.addView(card, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+        detailRow(card, "Profiles", plan.profileCount.toString())
+        detailRow(card, "Devices", plan.deviceCount.toString())
+        detailRow(card, "Scans", plan.scanCount.toString())
+        if (plan.renamed.isNotEmpty()) {
+            view.addView(TextView(this).apply {
+                text = "Name collisions"
+                textSize = 13f
+                setTextColor(green)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(0, dp(14), 0, dp(2))
+            })
+            for (change in plan.renamed) {
+                view.addView(TextView(this).apply {
+                    text = if (change.collided) {
+                        change.original + " already exists, will import as " + change.imported + "."
+                    } else {
+                        change.original + " will import as " + change.imported + "."
+                    }
+                    textSize = 13f
+                    setTextColor(ink)
+                    setLineSpacing(dp(2).toFloat(), 1f)
+                    setPadding(0, dp(3), 0, 0)
+                })
+            }
+        }
+        val note = if (plan.regeneratedIds > 0) {
+            "Colliding profile IDs are regenerated so existing profiles stay untouched."
+        } else {
+            "Existing profiles stay untouched."
+        }
+        view.addView(TextView(this).apply {
+            text = note
+            textSize = 13f
+            setTextColor(muted)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(10), 0, 0)
+        })
+
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        dialogButton(actions, "Cancel", accent = false) { dialog.dismiss() }
+        dialogButton(actions, "Import", accent = true) {
+            if (performImport(plan)) dialog.dismiss()
+        }
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
+    }
+
+    private fun performImport(plan: ImportPlan): Boolean {
+        try {
+            db.beginTransaction()
+            try {
+                for (entry in plan.profiles.asReversed()) {
+                    val values = ContentValues().apply {
+                        put("id", entry.getString("id"))
+                        put("body", entry.toString())
+                    }
+                    check(db.insertOrThrow("profiles", null, values) != -1L)
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        } catch (e: Exception) {
+            val message = "Could not import. Nothing was changed."
+            notice(message)
+            announce(message)
+            return false
+        }
+        profiles.addAll(0, plan.profiles)
+        profile = plan.profiles.firstOrNull()
+        confirmedSession = ""
+        val names = plan.profiles.joinToString(", ") { it.optString("name") }
+        val prefix = if (plan.profileCount == 1) {
+            "Imported 1 profile"
+        } else {
+            "Imported " + plan.profileCount + " profiles"
+        }
+        val message = "$prefix as $names."
+        notice(message)
+        announce(message)
+        go(0)
+        return true
+    }
+
+    // --------------------------------------------------------------- share
+
+    private fun showShareDialog(
+        profileJson: JSONObject,
+        scanIndex: Int,
+        baseline: Int,
+        activeFilter: String,
+        activeQuery: String
+    ) {
+        val scan = profileJson.optJSONArray("scans")?.optJSONObject(scanIndex)
+        val scanLabel = scan?.let { stamp(it.optLong("at", 0L)) }.orEmpty()
+        val devices = profileJson.optJSONObject("devices")
+        val rows = if (scan == null) emptyList() else {
+            Inventory.compare(profileJson, scanIndex, baseline).filter { result ->
+                val row = result.data
+                val device = devices?.optJSONObject(row.optString("id")) ?: JSONObject()
+                val name = device.optString("label").ifEmpty { row.optString("name") }
+                val ip = row.optString("ip")
+                val queryMatch = activeQuery.isEmpty() ||
+                    name.contains(activeQuery, ignoreCase = true) ||
+                    row.optString("name").contains(activeQuery, ignoreCase = true) ||
+                    ip.contains(activeQuery, ignoreCase = true)
+                Evidence.matchesFilter(result, activeFilter) && queryMatch
+            }
+        }
+        var includeIp = false
+        var includeMac = false
+
+        val view = column().apply { setPadding(dp(22), dp(18), dp(22), dp(8)) }
+        view.addView(TextView(this).apply {
+            text = "Share snapshot"
+            textSize = 22f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            isAccessibilityHeading = true
+        })
+        view.addView(TextView(this).apply {
+            text = "Shares a plain-text list of devices you are viewing. IP and MAC are hidden unless you turn them on. Review before sending — text leaves the app."
+            textSize = 13f
+            setTextColor(muted)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(6), 0, 0)
+        })
+
+        fun toggleRow(title: String): Pair<LinearLayout, TextView> {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(48)
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                background = RippleDrawable(
+                    ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
+                    pill(Color.WHITE),
+                    null
+                )
+                isClickable = true
+                isFocusable = true
+            }
+            row.addView(TextView(this).apply {
+                text = title
+                textSize = 15f
+                setTextColor(ink)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            val badgeView = badge("Hidden", absentBadge, absentText)
+            row.addView(badgeView)
+            view.addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            return row to badgeView
+        }
+
+        val (ipRow, ipBadge) = toggleRow("Include IP")
+        val (macRow, macBadge) = toggleRow("Include MAC")
+
+        val preview = TextView(this).apply {
+            textSize = 13f
+            setTextColor(ink)
+            typeface = Typeface.MONOSPACE
+            setLineSpacing(dp(2).toFloat(), 1f)
+        }
+        val previewCard = column().apply {
+            background = panel(cardTint, 16)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        previewCard.addView(preview)
+        view.addView(previewCard, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+
+        val helper = TextView(this).apply {
+            textSize = 13f
+            setTextColor(muted)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(8), 0, 0)
+            visibility = View.GONE
+        }
+        view.addView(helper)
+
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        view.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+        lateinit var dialog: AlertDialog
+        dialogButton(actions, "Cancel", accent = false) { dialog.dismiss() }
+        val shareButton = dialogButton(actions, "Share", accent = true, description = "Share snapshot") {
+            val result = DeviceSnapshot.build(
+                profileJson.optString("name"),
+                scanLabel,
+                devices,
+                rows,
+                SnapshotOptions(includeIp, includeMac),
+                hasScan = scan != null
+            )
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "LANblik snapshot")
+                putExtra(Intent.EXTRA_TEXT, result.text)
+            }
+            dialog.dismiss()
+            try {
+                startActivity(Intent.createChooser(send, "Share snapshot"))
+                notice("Opening share sheet.")
+            } catch (e: ActivityNotFoundException) {
+                notice("No share target available.")
+            } catch (e: Exception) {
+                notice("No share target available.")
+            }
+        }
+
+        fun refresh() {
+            ipBadge.text = if (includeIp) "Included" else "Hidden"
+            ipBadge.setTextColor(if (includeIp) green else absentText)
+            ipBadge.background = panel(if (includeIp) seenBadge else absentBadge, 20)
+            ipRow.contentDescription = "Include IP addresses, " + (if (includeIp) "on" else "off") + ". Double tap to toggle."
+            macBadge.text = if (includeMac) "Included" else "Hidden"
+            macBadge.setTextColor(if (includeMac) green else absentText)
+            macBadge.background = panel(if (includeMac) seenBadge else absentBadge, 20)
+            macRow.contentDescription = "Include MAC addresses, " + (if (includeMac) "on" else "off") + ". Double tap to toggle."
+            val previewValue = DeviceSnapshot.build(
+                profileJson.optString("name"),
+                scanLabel,
+                devices,
+                rows,
+                SnapshotOptions(includeIp, includeMac),
+                hasScan = scan != null
+            ).text
+            val lines = previewValue.lines()
+            val shown = if (lines.size > 40) {
+                lines.take(40).joinToString("\n") + "\n… and " + (lines.size - 40) + " more lines"
+            } else {
+                previewValue
+            }
+            preview.text = shown
+            preview.contentDescription = "Snapshot preview. $shown"
+            val canShare = rows.isNotEmpty()
+            helper.text = if (canShare) "" else "No devices to share yet — run a scan first."
+            helper.visibility = if (canShare) View.GONE else View.VISIBLE
+            shareButton.isEnabled = canShare
+            shareButton.isClickable = canShare
+            shareButton.alpha = if (canShare) 1f else 0.45f
+        }
+
+        ipRow.setOnClickListener {
+            includeIp = !includeIp
+            refresh()
+            ipRow.announceForAccessibility(if (includeIp) "IP addresses included." else "IP addresses hidden.")
+        }
+        macRow.setOnClickListener {
+            includeMac = !includeMac
+            refresh()
+            macRow.announceForAccessibility(if (includeMac) "MAC addresses included." else "MAC addresses hidden.")
+        }
+        refresh()
+
+        val scroll = ScrollView(this).apply { addView(view) }
+        dialog = AlertDialog.Builder(this).setView(scroll).create()
+        styleDialog(dialog)
     }
 
     // ----------------------------------------------------------------- scans
@@ -808,7 +1645,7 @@ class MainActivity : Activity() {
     }
 
     private fun history() {
-        val scans = profile?.getJSONArray("scans")?.objects().orEmpty()
+        val scans = profile?.optJSONArray("scans")?.objects().orEmpty()
         if (scans.isEmpty()) {
             label(content, "No saved scans.")
             return
@@ -816,8 +1653,8 @@ class MainActivity : Activity() {
         scans.forEachIndexed { position, scan ->
             val warnings = ScanDiagnostics.scanWarnings(scan)
             val suffix = if (warnings.isNotEmpty()) " · check" else ""
-            val summary = stamp(scan.getLong("at")) + "   ·   " +
-                scan.getJSONArray("rows").length() + " visible" + suffix
+            val summary = stamp(scan.optLong("at", 0L)) + "   ·   " +
+                (scan.optJSONArray("rows")?.length() ?: 0) + " visible" + suffix
             button(content, summary) { chooseComparison(scans, position) }
         }
     }
@@ -895,14 +1732,17 @@ class MainActivity : Activity() {
         val current = profile
         if (current == null) {
             label(content, "Select a profile first.")
+            shareSnapshotEntry(hasScan = false)
             return
         }
-        val selected = current.getJSONArray("scans").optJSONObject(index)
+        val selected = current.optJSONArray("scans")?.optJSONObject(index)
         if (selected == null) {
             label(content, "No saved scans.")
+            shareSnapshotEntry(hasScan = false)
             return
         }
-        label(content, stamp(selected.getLong("at")))
+        label(content, stamp(selected.optLong("at", 0L)))
+        shareSnapshotEntry(hasScan = true)
 
         val search = EditText(this).apply {
             hint = "Search name or IP"
@@ -1608,7 +2448,14 @@ class MainActivity : Activity() {
         return view
     }
 
-    private fun button(parent: LinearLayout, title: String, accent: Boolean = false, action: () -> Unit): TextView {
+    private fun button(
+        parent: LinearLayout,
+        title: String,
+        accent: Boolean = false,
+        enabled: Boolean = true,
+        description: String? = null,
+        action: () -> Unit
+    ): TextView {
         val view = TextView(this).apply {
             text = title
             textSize = 15f
@@ -1616,15 +2463,18 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(12), dp(16), dp(12))
             gravity = Gravity.CENTER_VERTICAL
             setLineSpacing(dp(3).toFloat(), 1f)
-            isClickable = true
+            isEnabled = enabled
+            isClickable = enabled
             isFocusable = true
+            alpha = if (enabled) 1f else 0.45f
             minimumHeight = dp(48)
+            contentDescription = description ?: title
             background = RippleDrawable(
                 ColorStateList.valueOf(Color.argb(30, 16, 36, 46)),
                 pill(if (accent) lime else Color.WHITE),
                 null
             )
-            setOnClickListener { action() }
+            if (enabled) setOnClickListener { action() }
         }
         parent.addView(view, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
         return view
@@ -1782,24 +2632,59 @@ class MainActivity : Activity() {
         return valueView
     }
 
-    private fun persist(updated: JSONObject): Boolean = try {
-        val values = ContentValues().apply {
-            put("id", updated.getString("id"))
-            put("body", updated.toString())
+    private fun persist(updated: JSONObject): Boolean {
+        val normalized = ProfileSafety.normalize(updated).profile
+        if (normalized == null) {
+            notice("Could not save your changes.")
+            return false
         }
-        check(db.insertWithOnConflict("profiles", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
-
-        val id = updated.getString("id")
-        profiles.removeAll { it.getString("id") == id }
-        profiles.add(0, updated)
-        profile = updated
-        true
-    } catch (e: Exception) {
-        notice("Could not save your changes.")
-        false
+        val id = normalized.optString("id")
+        val newBody = normalized.toString()
+        return try {
+            db.beginTransaction()
+            try {
+                db.rawQuery("SELECT body FROM profiles WHERE id=?", arrayOf(id)).use { cursor ->
+                    val existing = if (cursor.moveToFirst()) cursor.getString(0).orEmpty() else null
+                    if (ProfileBackups.shouldStorePrevious(existing, newBody)) {
+                        val backupValues = ContentValues().apply {
+                            put("profile_id", id)
+                            put("body", existing)
+                            put("saved_at", System.currentTimeMillis())
+                        }
+                        check(
+                            db.insertWithOnConflict(
+                                "profile_backups",
+                                null,
+                                backupValues,
+                                SQLiteDatabase.CONFLICT_REPLACE
+                            ) != -1L
+                        )
+                    }
+                }
+                val values = ContentValues().apply {
+                    put("id", id)
+                    put("body", newBody)
+                }
+                check(db.insertWithOnConflict("profiles", null, values, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            profiles.removeAll { it.optString("id") == id }
+            profiles.add(0, normalized)
+            profile = normalized
+            true
+        } catch (e: Exception) {
+            notice("Could not save your changes.")
+            false
+        }
     }
 
     private fun notice(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+
+    private fun announce(message: String) {
+        runCatching { root.announceForAccessibility(message) }
+    }
 
     private fun stamp(at: Long) =
         DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM).format(Date(at))
@@ -1810,5 +2695,8 @@ class MainActivity : Activity() {
 
         /** Minimum gap between TalkBack probe state announcements. */
         const val ANNOUNCE_INTERVAL_MS = 1_000L
+
+        const val REQUEST_EXPORT = 1001
+        const val REQUEST_IMPORT = 1002
     }
 }

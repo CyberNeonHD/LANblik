@@ -1,4 +1,4 @@
-# LANblik 0.1.6
+# LANblik 0.1.7
 
 LANblik is a free, open-source network inventory app for Android 13+. It scans your Wi-Fi with mDNS, UPnP, a TCP sweep and router DNS, then saves each scan so you can see which devices appeared, returned or disappeared over time. Everything is stored locally on your phone.
 
@@ -24,6 +24,12 @@ Devices with mDNS TXT records or a reachable local UPnP description also show ma
 Device details include quick actions: copy the IP or MAC address, open the presentation URL or device web address in the system browser, and send a Wake-on-LAN magic packet. A MAC address can be set or corrected in the edit dialog when Android hides the ARP table; it is validated, normalised to colon-separated uppercase and stored locally. Wake-on-LAN sends the standard 102-byte packet on UDP ports 9 and 7 through the active Wi-Fi network, off the main thread, and reports only that the packet was sent because delivery cannot be confirmed. It needs the same Wi-Fi network/VLAN, target hardware support and standby power; no new permissions or dependencies are added.
 
 Device details also show an availability summary across retained scans, with a Presence history dialog listing each scan newest first as Seen, New, Returned or Not seen and noting IP changes. History is derived on demand from the existing 50 retained scans, so no storage format changes are needed; "Not seen" means the device was missed by that scan, not that it is powered off.
+
+Stored profiles are validated and normalized on load and save: missing legacy fields receive safe defaults, orphan scan rows keep a placeholder device entry, extra scans are trimmed to the existing 50-scan limit and non-monotonic timestamps are reordered. Unreadable profile rows are set aside in a quarantine table and reported non-destructively instead of blocking startup. Before an existing profile is overwritten, its previous body is saved in a one-generation local backup table, and Restore previous version swaps it back atomically after confirmation (the current version is backed up first). Legacy v0.1.x profiles still load and compare unchanged.
+
+The profiles menu can export the selected profile or all profiles as a versioned JSON backup, export the latest scan as RFC 4180-safe CSV, and import a JSON backup as new profiles. Imports are validated completely before any database write, capped at 10 MB with schema version 1 only, never overwrite existing profiles, regenerate colliding profile IDs and rename name collisions with an imported suffix. Export and import use the Android Storage Access Framework with no storage permissions. Files are plain text and include names, labels, notes, IPs and MACs; there is no encryption or cloud sync.
+
+Overview and Devices also offer Share snapshot, which builds a readable plain-text device list and sends it through the system share sheet. IP and MAC addresses are hidden by default and only included when explicitly turned on in the preview dialog; no data is saved and no network or storage permission is used.
 
 
 ## Updating
@@ -51,8 +57,11 @@ The delivered APK was built with build-sdk.ps1 using the offline SDK tools, Kotl
 - mDNS TXT and UPnP description parsing, local-only fetch policy and metadata merge/backward compatibility
 - MAC validation, Wake-on-LAN magic-packet bytes and subnet broadcast derivation
 - presence timeline statuses, availability summary, IP changes, rename and empty/malformed history
+- profile validation/normalization, orphan rows, scan limits, timestamp ordering and legacy compatibility
+- backup policy, restore planning, JSON envelope parse/serialize, import ID/name collision handling and CSV escaping
+- snapshot default redaction, opt-in IP/MAC, empty/no-scan states, line formatting and length cap
 
-The suite uses `Inventory.kt`, `DnsPacket.kt`, `Vendor.kt`, `Diagnostics.kt`, `DeviceIdentity.kt`, `UpnpPolicy.kt` and `WakeOnLan.kt`, so compile those files together, with an `org.json` library on the classpath (`org.json:json:20250517`), and run the `be.lanblik.app.InventoryCheckKt` main class:
+The suite uses `Inventory.kt`, `DnsPacket.kt`, `Vendor.kt`, `Diagnostics.kt`, `DeviceIdentity.kt`, `UpnpPolicy.kt`, `WakeOnLan.kt`, `ProfileSafety.kt`, `ProfileBackups.kt`, `BackupFiles.kt` and `DeviceSnapshot.kt`, so compile those files together, with an `org.json` library on the classpath (`org.json:json:20250517`), and run the `be.lanblik.app.InventoryCheckKt` main class:
 
 Example:
 ```sh
@@ -64,7 +73,11 @@ kotlinc -jvm-target 17 -include-runtime -classpath json-20250517.jar \
   app/src/main/java/be/lanblik/app/Vendor.kt \
   app/src/main/java/be/lanblik/app/DeviceIdentity.kt \
   app/src/main/java/be/lanblik/app/UpnpPolicy.kt \
-  app/src/main/java/be/lanblik/app/WakeOnLan.kt
+  app/src/main/java/be/lanblik/app/WakeOnLan.kt \
+  app/src/main/java/be/lanblik/app/ProfileSafety.kt \
+  app/src/main/java/be/lanblik/app/ProfileBackups.kt \
+  app/src/main/java/be/lanblik/app/BackupFiles.kt \
+  app/src/main/java/be/lanblik/app/DeviceSnapshot.kt
 
 java -cp "test.jar:json-20250517.jar" be.lanblik.app.InventoryCheckKt
 ```
