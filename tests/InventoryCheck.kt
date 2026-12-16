@@ -640,5 +640,60 @@ fun main() {
     check(DeviceTimeline(emptyList(), 1, 1, 100, null, null).availabilityText() == "1/1")
     check(DeviceTimeline(emptyList(), 0, 0, 0, null, null).availabilityText() == "No history yet")
 
+    // --- QA regression checks: policy edges, parser edges and timeline/grouping edges ---
+    check(UpnpLocations.allowed("http://192.168.1.1./desc.xml", subnet) == null)
+    check(UpnpLocations.allowed("http://[::ffff:c0a8:101]/desc.xml", subnet) == null)
+    check(UpnpLocations.allowed("http://192.168.1.1:0/desc.xml", subnet) == null)
+    check(UpnpLocations.allowed("http://@192.168.1.1/desc.xml", subnet) == null)
+    check(UpnpLocations.allowed("http://192.168.1.1:65535/desc.xml", subnet)?.port == 65535)
+    check(UpnpLocations.allowed("HTTP://192.168.1.1/desc.xml", subnet) != null)
+    check(!LocalSubnet("100.64.1.10", 24).isUsable)
+    check(HttpBody.extract("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n005\r\nhello\r\n0\r\n\r\n".toByteArray()) == "hello")
+    check(HttpBody.extract("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n".toByteArray()) == "0123456789")
+    check(HttpBody.extract("HTTP/1.1 200\r\nContent-Length: 2\r\n\r\nhi".toByteArray()) == "hi")
+    check(UpnpDescription.parse("<root><device><manufacturer>X</manufacturer>").isEmpty)
+    check(UpnpDescription.parse("<root><device><manufacturer>Acme &amp; Co</manufacturer></device></root>").manufacturer == "Acme & Co")
+    check(UpnpDescription.parse(
+        "<root><device><presentationURL><![CDATA[http://192.168.1.1/a?x=1&y=2]]></presentationURL></device></root>"
+    ).presentationUrl == "http://192.168.1.1/a?x=1&y=2")
+    check(TxtMetadata.parse(mapOf(
+        "model" to byteArrayOf(),
+        "md" to "FallbackModel".toByteArray()
+    )).model == "FallbackModel")
+    check(WakeOnLan.normalizeMac("aa:bb-cc:dd-ee:ff") == "AA:BB:CC:DD:EE:FF")
+    check(WakeOnLan.broadcastAddress("192.168.1.5", 30) == "192.168.1.7")
+    check(WakeOnLan.broadcastAddress("10.0.0.5", 1) == "127.255.255.255")
+    check(WakeOnLan.broadcastAddress("192.168.1.5", 31) == null)
+    check(WakeOnLan.broadcastAddress("192.168.1.5", 32) == null)
+    val groupedIdentity = Inventory.append(Inventory.create("grouped", "Grouped"), listOf(
+        Announcement("Printer", "_ipp._tcp.", "192.168.1.7", source = "mDNS", identity = "a", model = "ModelX"),
+        Announcement("Printer", "_http._tcp.", "192.168.1.7", source = "UPnP", identity = "b", manufacturer = "MakerY")
+    ), 120, null, null)
+    val groupedRow = groupedIdentity.getJSONArray("scans").getJSONObject(0).getJSONArray("rows").getJSONObject(0)
+    check(groupedRow.optString("model") == "ModelX" && groupedRow.optString("manufacturer") == "MakerY")
+    val badUrlProfile = Inventory.append(Inventory.create("badurl", "BadUrl"), listOf(
+        Announcement("D", "_http._tcp.", "192.168.1.8", source = "mDNS", identity = "x", presentationUrl = "javascript:alert(1)")
+    ), 121, null, null)
+    check(!badUrlProfile.getJSONObject("devices").getJSONObject("d1").has("presentationUrl"))
+    // A device first appearing in a middle retained scan is New at that scan.
+    val midProfile = JSONObject("""{"devices":{"d1":{"id":"d1","first":200}},"scans":[{"at":300,"rows":[]},{"at":200,"rows":[{"id":"d1","ip":"192.168.1.2"}]},{"at":100,"rows":[]}]}""")
+    val midHistory = deviceTimeline(midProfile, "d1")
+    check(midHistory.entries.map { it.status } == listOf("Not seen", "New", "Not seen"))
+    check(deviceTimeline(JSONObject("{}"), "d1").totalScans == 0)
+    // Regression: an oversized chunked length must return null, not throw.
+    val overflowResult = runCatching {
+        HttpBody.extract("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7fffffff\r\nhello\r\n0\r\n\r\n".toByteArray())
+    }
+    check(overflowResult.isSuccess && overflowResult.getOrNull() == null) { "chunked overflow must return null, not throw" }
+    // Regression: presentation URLs up to the 300-char cap must survive parsing intact.
+    val longPresentation = "http://192.168.1.1:8080/" + "a".repeat(150)
+    check(longPresentation.length == 174)
+    check(UpnpDescription.parse(
+        "<root><device><presentationURL>$longPresentation</presentationURL></device></root>"
+    ).presentationUrl == longPresentation) { "UPnP presentation URL truncated" }
+    check(TxtMetadata.parse(mapOf(
+        "presentationurl" to longPresentation.toByteArray()
+    )).presentationUrl == longPresentation) { "TXT presentation URL truncated" }
+
     println("Passed legacy profile, grouping, address change, labels, scan history, absence, return, identity, retention, DNS PTR, vendor, diagnostics, warning, evidence, filter, enrichment, UPnP policy, MAC, Wake-on-LAN, timeline and regression checks.")
 }
