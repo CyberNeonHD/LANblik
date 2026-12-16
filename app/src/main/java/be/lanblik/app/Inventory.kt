@@ -100,7 +100,7 @@ object Inventory {
         diagnostics: ScanDiagnostics? = null
     ): JSONObject {
         val profile = JSONObject(old.toString())
-        val devices = profile.getJSONObject("devices")
+        val devices = profile.optJSONObject("devices") ?: JSONObject().also { profile.put("devices", it) }
         val known = existingKeys(devices)
         val groups = groupObservations(observations)
 
@@ -118,7 +118,8 @@ object Inventory {
         if (diagnostics != null) {
             scan.put(ScanDiagnostics.KEY, diagnostics.toJson(rows.length()))
         }
-        val scans = listOf(scan) + profile.getJSONArray("scans").objects().take(MAX_SCANS - 1)
+        val previousScans = scanObjects(profile)
+        val scans = listOf(scan) + previousScans.take(MAX_SCANS - 1)
 
         // Devices no longer present in any retained scan and without user data are dropped.
         dropUnusedDevices(devices, scans)
@@ -127,25 +128,37 @@ object Inventory {
 
     /** Compares one saved scan with an older one and labels every device. */
     fun compare(profile: JSONObject, index: Int, baseline: Int): List<ResultRow> {
-        val history = profile.getJSONArray("scans")
+        val history = profile.optJSONArray("scans") ?: return emptyList()
         val scan = history.optJSONObject(index) ?: return emptyList()
         val before = history.optJSONObject(baseline)
-        val devices = profile.getJSONObject("devices")
-        val previousRows = before?.getJSONArray("rows")?.objects().orEmpty()
-            .associateBy { it.getString("id") }
+        val devices = profile.optJSONObject("devices") ?: JSONObject()
+        val previousRows = rowObjects(before)
+            .filter { it.optString("id").isNotEmpty() }
+            .associateBy { it.optString("id") }
             .toMutableMap()
 
-        val current = scan.getJSONArray("rows").objects().map { row ->
-            val previous = previousRows.remove(row.getString("id"))
+        val current = rowObjects(scan).filter { it.optString("id").isNotEmpty() }.map { row ->
+            val id = row.optString("id")
+            val previous = previousRows.remove(id)
             val status = when {
                 before == null -> "Baseline"
                 previous != null -> "Seen"
-                devices.getJSONObject(row.getString("id")).getLong("first") > before.getLong("at") -> "New"
+                devices.optJSONObject(id)?.optLong("first", 0L)?.let { it > before.optLong("at", 0L) } == true -> "New"
                 else -> "Returned"
             }
             ResultRow(row, status, changedAddress(row, previous))
         }
         return current + previousRows.values.map { ResultRow(it, "Not seen") }
+    }
+
+    private fun rowObjects(scan: JSONObject?): List<JSONObject> {
+        val rows = scan?.optJSONArray("rows") ?: return emptyList()
+        return (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
+    }
+
+    private fun scanObjects(profile: JSONObject): List<JSONObject> {
+        val scans = profile.optJSONArray("scans") ?: return emptyList()
+        return (0 until scans.length()).mapNotNull { scans.optJSONObject(it) }
     }
 
     private fun deviceRow(
@@ -171,7 +184,7 @@ object Inventory {
             .put("icon", "")
             .put("note", "")
         val previousKeys = device.optJSONArray("keys") ?: JSONArray()
-        val allKeys = keys + (0 until previousKeys.length()).map(previousKeys::getString)
+        val allKeys = keys + (0 until previousKeys.length()).mapNotNull { previousKeys.optString(it, "").takeIf(String::isNotEmpty) }
         val sources = group.map { it.source }.filter { it.isNotEmpty() }.distinct()
         device
             .put("keys", JSONArray(allKeys.distinct().take(MAX_KEYS_PER_DEVICE)))
@@ -211,9 +224,12 @@ object Inventory {
     private fun existingKeys(devices: JSONObject): Map<String, Set<String>> {
         val known = mutableMapOf<String, MutableSet<String>>()
         for (device in devices.records()) {
-            val keys = device.getJSONArray("keys")
+            val keys = device.optJSONArray("keys") ?: continue
+            val id = device.optString("id", "")
+            if (id.isEmpty()) continue
             for (position in 0 until keys.length()) {
-                known.getOrPut(keys.getString(position)) { mutableSetOf() } += device.getString("id")
+                val key = keys.optString(position, "")
+                if (key.isNotEmpty()) known.getOrPut(key) { mutableSetOf() } += id
             }
         }
         return known
@@ -226,15 +242,16 @@ object Inventory {
 
     private fun dropUnusedDevices(devices: JSONObject, scans: List<JSONObject>) {
         val retained = scans
-            .flatMap { it.getJSONArray("rows").objects() }
-            .map { it.getString("id") }
+            .flatMap { rowObjects(it) }
+            .map { it.optString("id", "") }
             .toSet()
         devices.records()
             .filter { device ->
-                device.getString("id") !in retained &&
+                val id = device.optString("id", "")
+                id.isNotEmpty() && id !in retained &&
                     listOf("label", "icon", "note").all { device.optString(it).isEmpty() }
             }
-            .forEach { devices.remove(it.getString("id")) }
+            .forEach { devices.remove(it.optString("id")) }
     }
 
     private fun changedAddress(row: JSONObject, previous: JSONObject?): String {
@@ -243,7 +260,7 @@ object Inventory {
     }
 
     private fun newDeviceId(profile: JSONObject): String {
-        val sequence = profile.getInt("sequence") + 1
+        val sequence = profile.optInt("sequence", 0) + 1
         profile.put("sequence", sequence)
         return "d$sequence"
     }
@@ -273,7 +290,7 @@ object Inventory {
         .toString()
         .replace("\\/", "/")
 
-    private const val MAX_SCANS = 50
+    const val MAX_SCANS = 50
     private const val MAX_KEYS_PER_DEVICE = 20
 }
 
