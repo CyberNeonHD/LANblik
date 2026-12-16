@@ -17,6 +17,47 @@ data class Announcement(
 /** A row of one scan, plus how it relates to the comparison scan. */
 data class ResultRow(val data: JSONObject, val status: String, val previousIp: String = "")
 
+/**
+ * Maps a row's recorded probe sources to an evidence confidence label.
+ * Missing, empty or unknown sources stay Unknown rather than defaulting to Confirmed.
+ */
+object Evidence {
+    const val CONFIRMED = "Confirmed"
+    const val UNCONFIRMED = "Unconfirmed"
+    const val UNKNOWN = "Unknown"
+
+    private val confirmedSources = setOf("mDNS", "UPnP", "Address sweep")
+    private val unconfirmedSources = setOf("Router DNS", "ARP cache")
+
+    fun ofSources(sources: List<String>): String {
+        val cleaned = sources.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleaned.isEmpty()) return UNKNOWN
+        if (cleaned.any { it in confirmedSources }) return CONFIRMED
+        if (cleaned.any { it in unconfirmedSources }) return UNCONFIRMED
+        return UNKNOWN
+    }
+
+    fun ofRow(row: JSONObject): String {
+        val array = row.optJSONArray("sources") ?: return UNKNOWN
+        return ofSources((0 until array.length()).map { array.optString(it) })
+    }
+
+    fun ofResult(result: ResultRow): String = ofRow(result.data)
+
+    fun matchesFilter(result: ResultRow, filter: String): Boolean = when (filter) {
+        "All" -> true
+        "Visible" -> result.status != "Not seen"
+        "Unconfirmed" -> ofRow(result.data) == UNCONFIRMED
+        else -> filter == result.status
+    }
+
+    fun description(evidence: String): String = when (evidence) {
+        CONFIRMED -> "Confirmed — a live service answered recently."
+        UNCONFIRMED -> "Unconfirmed — not directly confirmed."
+        else -> "Unknown — recorded by an older version."
+    }
+}
+
 fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
 fun JSONObject.records() = keys().asSequence().map { getJSONObject(it) }.toList()
 
@@ -46,7 +87,8 @@ object Inventory {
         observations: List<Announcement>,
         time: Long,
         signal: Int?,
-        frequency: Int?
+        frequency: Int?,
+        diagnostics: ScanDiagnostics? = null
     ): JSONObject {
         val profile = JSONObject(old.toString())
         val devices = profile.getJSONObject("devices")
@@ -64,6 +106,9 @@ object Inventory {
             .put("rows", rows)
             .put("signal", signal)
             .put("band", frequency)
+        if (diagnostics != null) {
+            scan.put(ScanDiagnostics.KEY, diagnostics.toJson(rows.length()))
+        }
         val scans = listOf(scan) + profile.getJSONArray("scans").objects().take(MAX_SCANS - 1)
 
         // Devices no longer present in any retained scan and without user data are dropped.
@@ -118,9 +163,13 @@ object Inventory {
             .put("note", "")
         val previousKeys = device.optJSONArray("keys") ?: JSONArray()
         val allKeys = keys + (0 until previousKeys.length()).map(previousKeys::getString)
+        val sources = group.map { it.source }.filter { it.isNotEmpty() }.distinct()
         device
             .put("keys", JSONArray(allKeys.distinct().take(MAX_KEYS_PER_DEVICE)))
             .put("last", time)
+        if (Evidence.ofSources(sources) == Evidence.CONFIRMED) {
+            device.put("lastConfirmedAt", time)
+        }
 
         // Remember the MAC address so the vendor (OUI) can be shown later.
         // The first known MAC wins.
@@ -139,7 +188,7 @@ object Inventory {
             .put("ip", primary.ip)
             .put("types", JSONArray(group.map { it.type }.distinct()))
             .put("kind", primary.kind.ifEmpty { kind(primary.type) })
-            .put("sources", JSONArray(group.map { it.source.ifEmpty { "mDNS" } }.distinct()))
+            .put("sources", JSONArray(sources))
     }
 
     /** key -> ids of devices that already used that key. */
